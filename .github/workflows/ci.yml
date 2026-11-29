@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-22.04  # still has Python 3.8 in the toolcache
+    steps:
+      - uses: actions/checkout@v4
+      - name: ShellCheck
+        run: shellcheck install.sh bin/tailpulse
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.8"
+      - name: Server compiles on Python 3.8
+        run: python -m py_compile app/server.py
+      - name: Smoke test (demo mode)
+        run: |
+          python app/server.py --demo &
+          sleep 2
+          for p in / /manifest.webmanifest /sw.js /icon-192.png /api/now /api/history; do
+            curl -fsS -o /dev/null "http://127.0.0.1:61210$p" && echo "ok $p"
+          done
+          curl -fsS http://127.0.0.1:61210/api/now | python -c "import json,sys; d=json.load(sys.stdin); assert d['host'] and 'cpu' in d"
+      - name: Smoke test (real data)
+        run: |
+          pip install psutil
+          TAILPULSE_PORT=61299 python app/server.py &
+          sleep 4
+          curl -fsS http://127.0.0.1:61299/api/now | python -c "import json,sys; d=json.load(sys.stdin); assert 0 <= d['cpu'] <= 100; print(d['host'], d['cpu'], d['mem']['percent'])"
