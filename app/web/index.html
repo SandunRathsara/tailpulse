@@ -46,14 +46,16 @@
       var(--bg);
     background-attachment: fixed;
   }
-  main { max-width: 560px; margin: 0 auto; display: grid; gap: 14px; }
+  main { max-width: 560px; margin: 0 auto; }
+  .view, .device-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
 
-  header { display: flex; align-items: flex-end; justify-content: space-between; padding: 4px 4px 6px; }
-  h1 { margin: 0; font-size: 32px; font-weight: 750; letter-spacing: -.03em; }
+  header { display: flex; align-items: flex-end; justify-content: space-between; gap: 8px; padding: 4px 4px 6px; }
+  h1 { margin: 0; font-size: 32px; font-weight: 750; letter-spacing: -.03em; overflow-wrap: anywhere; }
   .meta { color: var(--muted); font-size: 13px; margin-top: 2px; }
-  .live { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 600;
-    color: var(--muted); padding: 6px 11px; border-radius: 999px; background: var(--card); border: 1px solid var(--card-border); }
-  .dot { width: 7px; height: 7px; border-radius: 50%; background: #4ade80; box-shadow: 0 0 0 0 rgba(74,222,128,.6); animation: ping 2s infinite; }
+  .status-badge { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 600;
+    color: var(--muted); padding: 6px 11px; border-radius: 999px; background: var(--card); border: 1px solid var(--card-border); white-space: nowrap; }
+  .dot { display: inline-block; flex: none; width: 7px; height: 7px; border-radius: 50%; background: #4ade80; box-shadow: 0 0 0 0 rgba(74,222,128,.6); animation: ping 2s infinite; }
+  .stale .dot, .scanning .dot { background: var(--tmp); animation: none; }
   .offline .dot { background: var(--hot); animation: none; }
   @keyframes ping { 0% { box-shadow: 0 0 0 0 rgba(74,222,128,.55); } 70% { box-shadow: 0 0 0 7px rgba(74,222,128,0); } 100% { box-shadow: 0 0 0 0 rgba(74,222,128,0); } }
 
@@ -65,6 +67,49 @@
     backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
   }
   .card h2 { margin: 0; font-size: 13px; font-weight: 600; color: var(--muted); letter-spacing: .02em; }
+  .actions, .device-nav { display: flex; align-items: center; gap: 8px; }
+  .device-nav {
+    position: sticky; top: 0; z-index: 10;
+    margin: calc(-1 * (env(safe-area-inset-top) + 18px)) -16px 0;
+    padding: calc(env(safe-area-inset-top) + 10px) 16px 10px;
+    background: transparent;
+    border-bottom: 1px solid transparent;
+    transition: background-color .18s, border-color .18s;
+  }
+  .device-nav.stuck {
+    background: rgba(7, 8, 12, .76);
+    border-bottom-color: var(--card-border);
+    backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+  }
+  @media (min-width: 593px) {
+    .device-nav.stuck { border-radius: 0 0 20px 20px; }
+  }
+  .control, .pill {
+    display: inline-flex; align-items: center; gap: 7px; white-space: nowrap;
+    border-radius: 999px; border: 1px solid var(--card-border); background: var(--card);
+    color: var(--text); font: inherit; font-size: 13px; text-decoration: none;
+  }
+  .control { flex: none; justify-content: center; min-width: 44px; min-height: 44px; padding: 0 12px; cursor: pointer; }
+  #rescan { font-size: 20px; }
+  #rescan[aria-busy="true"] span { animation: spin 1.2s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .pill { padding: 3px 8px; color: var(--muted); font-size: 11px; }
+  .switcher { display: flex; gap: 6px; min-width: 0; overflow-x: auto; scrollbar-width: none; padding: 2px; }
+  .switcher::-webkit-scrollbar { display: none; }
+  .switcher .control { color: var(--muted); }
+  .switcher [aria-current="page"] { color: var(--text); background: rgba(122,162,255,.16); border-color: var(--cpu); }
+  .device-card { display: block; color: inherit; text-decoration: none; }
+  .device-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .device-head strong { min-width: 0; max-width: 100%; font-size: 18px; overflow-wrap: anywhere; }
+  .device-card .stats { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .device-card .stat { padding-inline: 8px; }
+  .device-card .hot { color: var(--hot); }
+  .device-card .spark { height: 28px; margin-top: 8px; }
+  .device-card .empty { margin-top: 8px; }
+  .peer-helper p { margin: 8px 0 10px; }
+  @media (prefers-reduced-motion: reduce) {
+    .dot, #rescan[aria-busy="true"] span { animation: none; }
+  }
   .row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
   .big { font-size: 26px; font-weight: 700; letter-spacing: -.02em; }
   .big small { font-size: 14px; font-weight: 600; color: var(--muted); margin-left: 2px; }
@@ -113,14 +158,14 @@
   .item .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .item .num { color: var(--muted); font-size: 13px; white-space: nowrap; }
 
-  .ctr { display: flex; align-items: center; gap: 11px; padding: 2px 0; }
+  .ctr { display: flex; align-items: center; gap: 11px; padding: 2px 0; overflow-wrap: anywhere; }
   .ctr .s { width: 9px; height: 9px; border-radius: 50%; background: var(--faint); flex: none; }
   .ctr.running .s { background: #4ade80; box-shadow: 0 0 10px rgba(74,222,128,.55); }
   .ctr.exited .s, .ctr.dead .s { background: var(--hot); }
   .ctr .n { font-weight: 600; }
   .ctr .d { color: var(--muted); font-size: 12.5px; margin-left: auto; text-align: right; }
 
-  footer { text-align: center; color: var(--faint); font-size: 12px; margin-top: 4px; }
+  footer { text-align: center; color: var(--faint); font-size: 12px; margin-top: 4px; overflow-wrap: anywhere; }
   footer a { color: var(--muted); text-decoration: none; }
   [hidden] { display: none !important; }
   .empty { color: var(--faint); font-size: 13px; margin-top: 10px; }
@@ -142,70 +187,102 @@
 </svg>
 
 <main>
-  <header>
-    <div>
-      <h1 id="host">—</h1>
-      <div class="meta" id="meta">connecting…</div>
+  <div class="view" id="fleet">
+    <header>
+      <div>
+        <h1>tailpulse</h1>
+        <div class="meta" id="online-count">Connecting…</div>
+      </div>
+      <div class="actions">
+        <div class="status-badge offline" id="fleet-status"><span class="dot"></span><span>Offline</span></div>
+        <button class="control" id="rescan" type="button" aria-label="Rescan tailnet"><span aria-hidden="true">↻</span></button>
+      </div>
+    </header>
+    <div class="device-list" id="device-list"></div>
+    <section class="card peer-helper" id="peer-helper" hidden>
+      <h2>Add a device</h2>
+      <p class="muted">On another device in your tailnet, run <code>./install.sh --peer</code> on Linux or macOS, or <code>install.ps1</code> on Windows. Then scan to find it.</p>
+      <button class="control" id="scan-tailnet" type="button">Scan tailnet</button>
+    </section>
+  </div>
+
+  <div class="view" id="device-view" hidden>
+    <nav class="device-nav" aria-label="Device navigation">
+      <a class="control" href="#/">← Fleet</a>
+      <div class="switcher" id="switcher"></div>
+    </nav>
+    <header>
+      <div>
+        <h1 id="host">—</h1>
+        <div class="meta" id="meta">connecting…</div>
+      </div>
+      <div class="status-badge offline" id="live"><span class="dot"></span><span>Offline</span></div>
+    </header>
+
+    <section class="card muted" id="no-snapshot" hidden>No snapshot yet</section>
+    <div class="view" id="metrics" hidden>
+      <section class="gauges" id="gauges"></section>
+
+      <section class="card">
+        <div class="row"><h2>Processor</h2><span class="muted" id="cpu-hist-lbl">last 5 min</span></div>
+        <div class="row" style="margin-top:6px"><div class="big" id="cpu-big">–<small>%</small></div><div class="muted" id="cpu-freq"></div></div>
+        <svg class="spark" id="spark-cpu" viewBox="0 0 300 78" preserveAspectRatio="none">
+          <path id="cpu-area" fill="url(#f-cpu)"/><path id="cpu-line" class="line" stroke="#9a96ff"/>
+        </svg>
+        <div class="cores" id="cores"></div>
+        <div class="corelbl" id="corelbl"></div>
+        <div class="stats" id="load-stats" hidden>
+          <div class="stat"><b id="load1">–</b><span>load 1m</span></div>
+          <div class="stat"><b id="load5">–</b><span>load 5m</span></div>
+          <div class="stat"><b id="load15">–</b><span>load 15m</span></div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="row"><h2>Network</h2><span class="muted">physical interfaces</span></div>
+        <div class="legend">
+          <div><span class="k" style="--c:var(--rx)">Download</span><span class="v" id="rx">–</span></div>
+          <div><span class="k" style="--c:var(--tx)">Upload</span><span class="v" id="tx">–</span></div>
+        </div>
+        <svg class="spark" id="spark-net" viewBox="0 0 300 78" preserveAspectRatio="none">
+          <path id="rx-area" fill="url(#f-rx)"/><path id="tx-area" fill="url(#f-tx)"/>
+          <path id="rx-line" class="line" stroke="#3fb6ff"/><path id="tx-line" class="line" stroke="#ff8fd1"/>
+        </svg>
+        <div class="stats">
+          <div class="stat"><b id="dread">–</b><span>disk read</span></div>
+          <div class="stat"><b id="dwrite">–</b><span>disk write</span></div>
+          <div class="stat"><b id="swap">–</b><span>swap used</span></div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Top processes</h2>
+        <div class="list" id="procs"></div>
+      </section>
+
+      <section class="card">
+        <h2>Storage</h2>
+        <div class="list" id="disks"></div>
+      </section>
+
+      <section class="card" id="ctr-card" hidden>
+        <h2>Containers</h2>
+        <div class="list" id="ctrs"></div>
+      </section>
+
+      <footer id="foot"></footer>
     </div>
-    <div class="live" id="live"><span class="dot"></span><span id="livetxt">Live</span></div>
-  </header>
-
-  <section class="gauges" id="gauges"></section>
-
-  <section class="card">
-    <div class="row"><h2>Processor</h2><span class="muted" id="cpu-hist-lbl">last 5 min</span></div>
-    <div class="row" style="margin-top:6px"><div class="big" id="cpu-big">–<small>%</small></div><div class="muted" id="cpu-freq"></div></div>
-    <svg class="spark" id="spark-cpu" viewBox="0 0 300 78" preserveAspectRatio="none">
-      <path id="cpu-area" fill="url(#f-cpu)"/><path id="cpu-line" class="line" stroke="#9a96ff"/>
-    </svg>
-    <div class="cores" id="cores"></div>
-    <div class="corelbl" id="corelbl"></div>
-    <div class="stats">
-      <div class="stat"><b id="load1">–</b><span>load 1m</span></div>
-      <div class="stat"><b id="load5">–</b><span>load 5m</span></div>
-      <div class="stat"><b id="load15">–</b><span>load 15m</span></div>
-    </div>
-  </section>
-
-  <section class="card">
-    <div class="row"><h2>Network</h2><span class="muted">physical interfaces</span></div>
-    <div class="legend">
-      <div><span class="k" style="--c:var(--rx)">Download</span><span class="v" id="rx">–</span></div>
-      <div><span class="k" style="--c:var(--tx)">Upload</span><span class="v" id="tx">–</span></div>
-    </div>
-    <svg class="spark" id="spark-net" viewBox="0 0 300 78" preserveAspectRatio="none">
-      <path id="rx-area" fill="url(#f-rx)"/><path id="tx-area" fill="url(#f-tx)"/>
-      <path id="rx-line" class="line" stroke="#3fb6ff"/><path id="tx-line" class="line" stroke="#ff8fd1"/>
-    </svg>
-    <div class="stats">
-      <div class="stat"><b id="dread">–</b><span>disk read</span></div>
-      <div class="stat"><b id="dwrite">–</b><span>disk write</span></div>
-      <div class="stat"><b id="swap">–</b><span>swap used</span></div>
-    </div>
-  </section>
-
-  <section class="card">
-    <h2>Top processes</h2>
-    <div class="list" id="procs"></div>
-  </section>
-
-  <section class="card">
-    <h2>Storage</h2>
-    <div class="list" id="disks"></div>
-  </section>
-
-  <section class="card" id="ctr-card" hidden>
-    <h2>Containers</h2>
-    <div class="list" id="ctrs"></div>
-  </section>
-
-  <footer id="foot"></footer>
+  </div>
 </main>
 
 <script>
 const $ = id => document.getElementById(id);
-const WINDOW = 150, POLL = 2000;
-let hist = [], lastT = 0, fails = 0;
+const WINDOW = 150, POLL = 2000, FLEET_POLL = 10000;
+const fleetTitle = document.title;
+const snapshots = new Map();
+let hub, devices = [], fleetOnline = false;
+let activeId = null, activeDevice, hist = [], viewSeq = 0;
+let polling, pollTimer, fleetRequest, fleetRequestedAt, snapshotPending;
 
 const fmtB = (b, d = 1) => {
   const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0;
@@ -224,7 +301,7 @@ const R = 42, ARC = 2 * Math.PI * R * 0.75;
 const GAUGES = [
   { id: 'cpu', label: 'CPU', unit: '%', hot: 90 },
   { id: 'mem', label: 'Memory', unit: '%', hot: 90 },
-  { id: 'tmp', label: 'Temperature', unit: '°', hot: 85, max: 100 },
+  { id: 'tmp', label: 'Temperature', unit: '°', hot: 85 },
   { id: 'bat', label: 'Battery', unit: '%', cold: 15 },
 ];
 $('gauges').innerHTML = GAUGES.map(g => `
@@ -238,24 +315,28 @@ $('gauges').innerHTML = GAUGES.map(g => `
     <div class="sub">&nbsp;</div>
   </div>`).join('');
 
-function setGauge(id, value, sub) {
-  const g = GAUGES.find(x => x.id === id), el = $('gauge-' + id);
+const DISK_GAUGE = { id: 'bat', label: 'Disk', hot: 90, grad: 'mem' };
+
+function setGauge(g, value, sub) {
+  const el = $('gauge-' + g.id);
   const arc = el.querySelector('.arc');
-  if (value == null) { el.querySelector('.n').textContent = '–'; el.querySelector('.sub').textContent = sub || ''; return; }
-  const pct = Math.max(0, Math.min(1, value / (g.max || 100)));
+  const pct = Math.max(0, Math.min(1, (value ?? 0) / 100));
+  const hot = value != null && (value >= (g.hot ?? Infinity) || value <= (g.cold ?? -Infinity));
   arc.style.strokeDashoffset = ARC * (1 - pct);
-  const hot = (g.hot && value >= g.hot) || (g.cold && value <= g.cold);
-  el.classList.toggle('hot', !!hot);
-  arc.setAttribute('stroke', hot ? 'url(#g-hot)' : `url(#g-${g.grad || id})`);
-  el.querySelector('.n').textContent = Math.round(value);
+  arc.setAttribute('stroke', hot ? 'url(#g-hot)' : `url(#g-${g.grad || g.id})`);
+  el.classList.toggle('hot', hot);
+  el.querySelector('.n').textContent = value == null ? '–' : Math.round(value);
+  el.querySelector('.u').hidden = value == null;
+  el.querySelector('.lbl').textContent = g.label;
   el.querySelector('.sub').textContent = sub || ' ';
 }
 
-function paths(vals, max, W = 300, H = 78) {
+function paths(vals, max, W = 300, H = 78, slots = WINDOW) {
   const n = vals.length;
-  if (n < 2) return ['', ''];
-  const step = W / (WINDOW - 1), x0 = W - (n - 1) * step;
+  if (!n) return ['', ''];
+  const step = W / (Math.max(slots, 2) - 1), x0 = W - (n - 1) * step;
   const pts = vals.map((v, i) => [x0 + i * step, H - Math.max(0, Math.min(1, (v || 0) / max)) * (H - 4) - 2]);
+  if (n === 1) return [`M${W - 2} ${pts[0][1]}h2`, ''];
   const line = 'M' + pts.map(p => p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join('L');
   return [line, `${line}L${W} ${H}L${x0.toFixed(1)} ${H}Z`];
 }
@@ -264,102 +345,320 @@ function drawSparks() {
   const h = hist.slice(-WINDOW);
   let [l, a] = paths(h.map(p => p.cpu), 100);
   $('cpu-line').setAttribute('d', l); $('cpu-area').setAttribute('d', a);
-  const nmax = Math.max(64 * 1024, ...h.map(p => Math.max(p.rx, p.tx))) * 1.15;
+  const nmax = Math.max(64 * 1024, ...h.map(p => Math.max(p.rx || 0, p.tx || 0))) * 1.15;
   [l, a] = paths(h.map(p => p.rx), nmax); $('rx-line').setAttribute('d', l); $('rx-area').setAttribute('d', a);
   [l, a] = paths(h.map(p => p.tx), nmax); $('tx-line').setAttribute('d', l); $('tx-area').setAttribute('d', a);
 }
 
 let coresBuilt = 0;
-function render(s) {
-  document.title = `${Math.round(s.cpu)}% · ${s.host}`;
-  $('host').textContent = s.host;
-  $('meta').textContent = `${s.os} · up ${fmtDur(s.uptime)}`;
-
-  setGauge('cpu', s.cpu, s.freq ? `${(s.freq / 1000).toFixed(1)} GHz · ${s.ncpu} threads` : `${s.ncpu} threads`);
-  setGauge('mem', s.mem.percent, `${fmtB(s.mem.used)} of ${fmtB(s.mem.total, 0)}`);
-  const hottest = s.core_temps && s.core_temps.length ? Math.max(...s.core_temps) : null;
-  setGauge('tmp', s.temp, hottest != null ? `hottest core ${hottest}°` : 'package');
+function renderMetrics(s) {
+  const cores = Array.isArray(s.cores) ? s.cores : [];
+  const threads = s.ncpu ?? (cores.length || 1);
+  const cpu = Number.isFinite(s.cpu) ? s.cpu : 0;
+  const mem = s.mem || {}, memUsed = mem.used ?? 0, memTotal = mem.total ?? 0;
+  setGauge(GAUGES[0], s.cpu, s.freq ? `${(s.freq / 1000).toFixed(1)} GHz · ${threads} threads` : `${threads} threads`);
+  setGauge(GAUGES[1], mem.percent, memTotal ? `${fmtB(memUsed)} of ${fmtB(memTotal, 0)}` : '');
+  const hottest = s.core_temps?.length ? Math.max(...s.core_temps) : null;
+  setGauge(GAUGES[2], s.temp, s.temp == null ? 'no sensor' : hottest != null ? `hottest core ${hottest}°` : 'package');
   const b = s.battery;
   if (b) {
     let sub = b.status === 'Charging' ? 'Charging' : b.status === 'Full' || (b.plugged && b.percent >= 99) ? 'Full · plugged in'
       : b.plugged ? 'Plugged in' : b.secsleft ? `${fmtDur(b.secsleft)} left` : 'On battery';
-    if (b.watts && !(b.status === 'Full')) sub += ` · ${b.watts} W`;
-    setGauge('bat', b.percent, sub);
+    if (b.watts && b.status !== 'Full') sub += ` · ${b.watts} W`;
+    setGauge(GAUGES[3], b.percent, sub);
   } else {
-    // No battery (desktop, server, Pi): the 4th gauge shows the root disk instead.
-    const g = GAUGES[3], root = (s.disks || [])[0];
-    if (g.label !== 'Disk') {
-      Object.assign(g, { label: 'Disk', cold: 0, hot: 90, grad: 'mem' });
-      $('gauge-bat').querySelector('.lbl').textContent = 'Disk';
-    }
-    setGauge('bat', root ? root.percent : null, root ? `${fmtB(root.used, 0)} of ${fmtB(root.total, 0)}` : '');
+    const root = s.disks?.[0];
+    setGauge(DISK_GAUGE, root?.percent, root ? `${fmtB(root.used ?? 0, 0)} of ${fmtB(root.total ?? 0, 0)}` : '');
   }
 
-  $('cpu-big').innerHTML = `${s.cpu.toFixed(1)}<small>%</small>`;
+  $('cpu-big').innerHTML = `${cpu.toFixed(1)}<small>%</small>`;
   $('cpu-freq').textContent = s.freq ? `${(s.freq / 1000).toFixed(2)} GHz` : '';
-  [$('load1').textContent, $('load5').textContent, $('load15').textContent] = s.load.map(x => x.toFixed(2));
+  const hasLoad = Array.isArray(s.load) && s.load.length === 3 && s.load.every(Number.isFinite);
+  $('load-stats').hidden = !hasLoad;
+  if (hasLoad) [$('load1').textContent, $('load5').textContent, $('load15').textContent] = s.load.map(x => x.toFixed(2));
 
-  if (coresBuilt !== s.cores.length) {
-    coresBuilt = s.cores.length;
+  $('cores').hidden = $('corelbl').hidden = !cores.length;
+  if (coresBuilt !== cores.length) {
+    coresBuilt = cores.length;
     $('cores').style.setProperty('--n', coresBuilt); $('corelbl').style.setProperty('--n', coresBuilt);
-    $('cores').innerHTML = s.cores.map(() => '<div class="core"><i></i></div>').join('');
-    $('corelbl').innerHTML = s.cores.map((_, i) => `<span>${i}</span>`).join('');
+    $('cores').innerHTML = cores.map(() => '<div class="core"><i></i></div>').join('');
+    $('corelbl').innerHTML = cores.map((_, i) => `<span>${i}</span>`).join('');
   }
   [...$('cores').children].forEach((c, i) => {
-    c.firstChild.style.height = s.cores[i] + '%';
-    c.classList.toggle('hot', s.cores[i] >= 90);
+    c.firstChild.style.height = cores[i] + '%';
+    c.classList.toggle('hot', cores[i] >= 90);
   });
 
-  $('rx').textContent = fmtRate(s.net.rx); $('tx').textContent = fmtRate(s.net.tx);
-  $('dread').textContent = fmtRate(s.io.read); $('dwrite').textContent = fmtRate(s.io.write);
-  $('swap').textContent = s.swap.total ? `${Math.round(s.swap.percent)}%` : 'none';
+  $('rx').textContent = fmtRate(s.net?.rx ?? 0); $('tx').textContent = fmtRate(s.net?.tx ?? 0);
+  $('dread').textContent = fmtRate(s.io?.read ?? 0); $('dwrite').textContent = fmtRate(s.io?.write ?? 0);
+  $('swap').textContent = s.swap?.total ? `${Math.round(s.swap.percent ?? 0)}%` : 'none';
 
-  const pmax = Math.max(1, ...s.procs.map(p => p.cpu));
-  $('procs').innerHTML = s.procs.map(p => `
-    <div class="item"><div class="row"><span class="name">${esc(p.name)}</span><span class="num">${p.cpu.toFixed(1)}% · ${fmtB(p.mem, 0)}</span></div>
-    <div class="bar cpu"><i style="width:${Math.max(2, p.cpu / pmax * 100)}%"></i></div></div>`).join('');
+  const procs = Array.isArray(s.procs) ? s.procs : [];
+  const pmax = Math.max(1, ...procs.map(p => p.cpu ?? 0));
+  $('procs').innerHTML = procs.length ? procs.map(p => `
+    <div class="item"><div class="row"><span class="name">${esc(p.name ?? '?')}</span><span class="num">${(p.cpu ?? 0).toFixed(1)}% · ${fmtB(p.mem ?? 0, 0)}</span></div>
+    <div class="bar cpu"><i style="width:${Math.max(2, (p.cpu ?? 0) / pmax * 100)}%"></i></div></div>`).join('') : '<div class="empty">No processes</div>';
 
-  if (s.disks) $('disks').innerHTML = s.disks.map(d => `
-    <div class="item"><div class="row"><span class="name">${esc(d.mount)}</span><span class="num">${fmtB(d.used, 0)} / ${fmtB(d.total, 0)}</span></div>
-    <div class="bar ${d.percent >= 85 ? 'warn' : ''}"><i style="width:${d.percent}%"></i></div></div>`).join('');
+  $('disks').innerHTML = s.disks?.length ? s.disks.map(d => `
+    <div class="item"><div class="row"><span class="name">${esc(d.mount)}</span><span class="num">${fmtB(d.used ?? 0, 0)} / ${fmtB(d.total ?? 0, 0)}</span></div>
+    <div class="bar ${d.percent >= 85 ? 'warn' : ''}"><i style="width:${Number(d.percent ?? 0)}%"></i></div></div>`).join('') : '<div class="empty">No storage mounts</div>';
 
   $('ctr-card').hidden = !s.containers;
   if (s.containers) $('ctrs').innerHTML = s.containers.length ? s.containers.map(c => `
     <div class="ctr ${esc(c.state)}"><span class="s"></span><div><div class="n">${esc(c.name)}</div><div class="muted">${esc(c.image)}</div></div>
     <div class="d">${esc(c.status)}</div></div>`).join('') : '<div class="empty">No containers</div>';
 
-  $('foot').innerHTML = `<a href="https://github.com/SandunRathsara/tailpulse" target="_blank" rel="noopener">tailpulse ${esc(s.version || '')}</a> · ${esc(s.kernel)} · updated ${new Date(s.t * 1000).toLocaleTimeString()}`;
+  $('foot').innerHTML = `<a href="https://github.com/SandunRathsara/tailpulse" target="_blank" rel="noopener">tailpulse ${esc(s.version || '')}</a>${s.kernel ? ` · ${esc(s.kernel)}` : ''} · updated ${esc(new Date((s.t || Date.now() / 1000) * 1000).toLocaleTimeString())}`;
 }
 
-function setLive(ok) {
-  $('live').classList.toggle('offline', !ok);
-  $('livetxt').textContent = ok ? 'Live' : 'Offline';
+const statusLabels = { live: 'Live', stale: 'Stale', offline: 'Offline', scanning: 'Scanning…' };
+const deviceStatus = d => d.status === 'live' || d.status === 'stale' ? d.status : 'offline';
+const deviceHref = id => '#/device/' + encodeURIComponent(id);
+const lastSeen = t => t ? `last seen ${fmtDur(Math.max(0, Date.now() / 1000 - t))} ago` : 'waiting for data';
+
+function setStatus(id, status) {
+  const el = $(id);
+  el.className = `status-badge ${status}`;
+  el.lastElementChild.textContent = statusLabels[status];
 }
 
-async function tick() {
-  try {
-    const r = await fetch('api/now', { cache: 'no-store' });
-    const s = await r.json();
-    if (s.t) {
-      if (s.t > lastT) { hist.push({ t: s.t, cpu: s.cpu, mem: s.mem.percent, temp: s.temp, rx: s.net.rx, tx: s.net.tx }); lastT = s.t; }
-      if (hist.length > WINDOW) hist = hist.slice(-WINDOW);
-      render(s); drawSparks();
+function deviceMeta(d, s) {
+  if (deviceStatus(d) !== 'live') return s ? lastSeen(d.last_seen) : 'waiting for data';
+  if (!s) return 'No snapshot yet';
+  const os = [d.os, s.os].find(v => typeof v === 'string' && v.trim()) || 'Linux';
+  return Number.isFinite(s.uptime) ? `${os} · up ${fmtDur(s.uptime)}` : os;
+}
+
+function osLabel(d) {
+  const raw = [d.os_type, d.now?.os_type, d.os].find(v => typeof v === 'string' && v.trim()) || '';
+  const os = raw.toLowerCase();
+  if (/macos|darwin|mac os/.test(os)) return 'macOS';
+  if (os.includes('windows')) return 'Windows';
+  if (os) return 'Linux';
+  return '';
+}
+
+function fleetStat(label, value, unit, hot) {
+  return `<div class="stat"><b${hot ? ' class="hot"' : ''}>${value == null ? '–' : Math.round(value) + unit}</b><span>${label}</span></div>`;
+}
+
+function deviceCard(d) {
+  const s = d.now, status = deviceStatus(d), os = osLabel(d);
+  const cpu = s?.cpu, ram = s?.mem?.percent, temp = s?.temp;
+  const battery = s?.battery, disk = s?.disks?.[0]?.percent;
+  const samples = (d.spark ?? []).slice(-WINDOW).map(p => p.cpu);
+  const [line, area] = paths(samples, 100, 300, 28, samples.length);
+  return `<a class="card device-card ${status}" href="${esc(deviceHref(d.id))}">
+    <div class="device-head">
+      <span class="dot" role="img" aria-label="${statusLabels[status]}"></span><strong>${esc(d.name)}</strong>
+      ${d.is_local ? '<span class="pill">This device</span>' : ''}
+      ${os ? `<span class="pill">${os}</span>` : ''}
+    </div>
+    <div class="meta">${esc(deviceMeta(d, s))}</div>
+    <div class="stats">
+      ${fleetStat('CPU', cpu, '%', cpu >= 90)}
+      ${fleetStat('RAM', ram, '%', ram >= 90)}
+      ${fleetStat('Temp', temp, '°', temp != null && temp >= 85)}
+      ${battery ? fleetStat('Bat', battery.percent, '%', battery.percent != null && battery.percent <= 15)
+        : fleetStat('Disk', disk, '%', disk >= 90)}
+    </div>
+    ${!s && status !== 'live' ? '<div class="empty">No snapshot yet</div>' : ''}
+    ${line ? `<svg class="spark" viewBox="0 0 300 28" preserveAspectRatio="none" aria-hidden="true">
+      <path d="${area}" fill="url(#f-cpu)"/><path class="line" d="${line}" stroke="url(#l-cpu)"/>
+    </svg>` : ''}
+  </a>`;
+}
+
+function updateLinks(container, markup) {
+  if (container.renderedMarkup === markup) return;
+  const focused = container.contains(document.activeElement) ? document.activeElement.hash : null;
+  container.innerHTML = markup;
+  container.renderedMarkup = markup;
+  if (focused) [...container.children].find(link => link.hash === focused)?.focus({ preventScroll: true });
+}
+
+function renderFleetStatus() {
+  const scanning = !!fleetRequest?.refresh || (fleetOnline && hub?.discovering);
+  setStatus('fleet-status', scanning ? 'scanning' : fleetOnline ? 'live' : 'offline');
+  $('rescan').setAttribute('aria-busy', String(!!scanning));
+}
+
+function renderFleet() {
+  $('online-count').textContent = hub
+    ? `${devices.filter(d => d.status === 'live').length} of ${devices.length} online`
+    : fleetOnline ? '0 of 0 online' : 'Waiting for fleet data';
+  renderFleetStatus();
+  updateLinks($('device-list'), devices.map(deviceCard).join(''));
+  $('peer-helper').hidden = !(hub?.hub_enabled && devices.length <= 1);
+}
+
+function renderSwitcher(center = false) {
+  const strip = $('switcher');
+  const hadActive = strip.querySelector('[aria-current="page"]');
+  updateLinks(strip, devices.map(d => {
+    const status = deviceStatus(d);
+    return `<a class="control ${status}" href="${esc(deviceHref(d.id))}"${d.id === activeId ? ' aria-current="page"' : ''}>
+      <span class="dot" role="img" aria-label="${statusLabels[status]}"></span>${esc(d.name)}
+    </a>`;
+  }).join(''));
+  if (center || !hadActive) {
+    const pill = strip.querySelector('[aria-current="page"]');
+    if (pill) {
+      const bounds = strip.getBoundingClientRect();
+      const active = pill.getBoundingClientRect();
+      strip.scrollTo({ left: strip.scrollLeft + active.left - bounds.left + (active.width - bounds.width) / 2, behavior: 'smooth' });
     }
-    fails = 0; setLive(true);
-  } catch (e) { if (++fails > 1) setLive(false); }
+  }
 }
 
-async function start() {
-  try { hist = await (await fetch('api/history', { cache: 'no-store' })).json(); lastT = hist.length ? hist[hist.length - 1].t : 0; } catch (e) {}
-  await tick();
-  setInterval(() => { if (!document.hidden) tick(); }, POLL);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) start.refresh(); });
+function renderDevice() {
+  const d = { ...devices.find(d => d.id === activeId), ...activeDevice };
+  const s = snapshots.get(activeId);
+  const name = d.name || s?.host || activeId;
+  document.title = s && Number.isFinite(s.cpu) ? `${Math.round(s.cpu)}% · ${name}` : `${name} · tailpulse`;
+  $('host').textContent = name;
+  $('meta').textContent = deviceStatus(d) === 'live' ? deviceMeta(d, s) : lastSeen(d.last_seen);
+  setStatus('live', deviceStatus(d));
+  $('metrics').hidden = !s;
+  $('no-snapshot').hidden = !!s;
+  if (s) {
+    renderMetrics(s);
+    drawSparks();
+  }
 }
-start.refresh = async () => {
-  try { hist = await (await fetch('api/history', { cache: 'no-store' })).json(); lastT = hist.length ? hist[hist.length - 1].t : 0; } catch (e) {}
-  tick();
-};
-start();
+
+async function getJSON(url, signal) {
+  const r = await fetch(url, { cache: 'no-store', signal });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return r.json();
+}
+
+function rememberSnapshot(id, s) {
+  if (s?.t && s.t >= (snapshots.get(id)?.t ?? 0)) snapshots.set(id, s);
+}
+
+async function loadFleet(refresh = false) {
+  if (document.hidden || !polling || (fleetRequest && (!refresh || fleetRequest.refresh))) return;
+  const seq = viewSeq, signal = polling.signal, request = { refresh };
+  fleetRequest = request;
+  fleetRequestedAt = Date.now();
+  if (refresh) renderFleetStatus();
+  const isCurrent = () => seq === viewSeq && fleetRequest === request;
+  try {
+    const data = await getJSON(refresh ? 'api/devices?refresh=1' : 'api/devices', signal);
+    if (!isCurrent()) return;
+    hub = data.hub;
+    devices = data.devices;
+    devices.forEach(d => rememberSnapshot(d.id, d.now));
+    fleetOnline = true;
+  } catch {
+    if (isCurrent()) fleetOnline = false;
+  } finally {
+    if (isCurrent()) {
+      fleetRequest = null;
+      if (activeId === null) renderFleet();
+      else {
+        renderSwitcher();
+        renderDevice();
+      }
+    }
+  }
+}
+
+async function loadSnapshot() {
+  if (snapshotPending) return;
+  const seq = viewSeq, id = activeId, signal = polling.signal;
+  snapshotPending = true;
+  try {
+    const s = await getJSON(`api/devices/${encodeURIComponent(id)}/now`, signal);
+    if (seq !== viewSeq) return;
+    activeDevice = s._device;
+    rememberSnapshot(id, s);
+    if (s.t > (hist.at(-1)?.t ?? 0)) {
+      hist.push({ t: s.t, cpu: s.cpu, rx: s.net.rx, tx: s.net.tx });
+      if (hist.length > WINDOW) hist.shift();
+    }
+  } catch {
+    if (seq === viewSeq) activeDevice = { ...activeDevice, status: 'offline' };
+  } finally {
+    if (seq === viewSeq) {
+      snapshotPending = false;
+      renderDevice();
+    }
+  }
+}
+
+async function loadHistory() {
+  const seq = viewSeq, signal = polling.signal;
+  try {
+    const points = await getJSON(`api/devices/${encodeURIComponent(activeId)}/history`, signal);
+    if (seq !== viewSeq) return;
+    // A snapshot can arrive while history is loading.
+    const merged = new Map([...points, ...hist].map(p => [p.t, p]));
+    hist = [...merged.values()].sort((a, b) => a.t - b.t).slice(-WINDOW);
+    drawSparks();
+  } catch { /* Keep existing points when history is unavailable. */ }
+}
+
+function stopPolling() {
+  viewSeq++;
+  clearInterval(pollTimer);
+  polling?.abort();
+  polling = null;
+  fleetRequest = null;
+  snapshotPending = false;
+}
+
+function startPolling() {
+  if (document.hidden) return;
+  polling = new AbortController();
+  loadFleet();
+  if (activeId !== null) {
+    loadHistory();
+    loadSnapshot();
+  }
+  pollTimer = setInterval(() => {
+    if (document.hidden) return;
+    if (activeId === null || Date.now() - fleetRequestedAt >= FLEET_POLL) loadFleet();
+    if (activeId !== null) loadSnapshot();
+  }, POLL);
+}
+
+function syncNav() {
+  document.querySelector('.device-nav')?.classList.toggle('stuck', activeId !== null && window.scrollY > 8);
+}
+
+function route() {
+  stopPolling();
+  const match = location.hash.match(/^#\/device\/([^/]+)$/);
+  try { activeId = match ? decodeURIComponent(match[1]) : null; }
+  catch { activeId = null; }
+  activeDevice = undefined;
+  hist = [];
+  const fleet = activeId === null;
+  $('fleet').hidden = !fleet;
+  $('device-view').hidden = fleet;
+  if (fleet) {
+    document.title = fleetTitle;
+    renderFleet();
+  } else {
+    renderSwitcher(true);
+    renderDevice();
+  }
+  window.scrollTo(0, 0);
+  syncNav();
+  startPolling();
+}
+
+$('rescan').addEventListener('click', () => loadFleet(true));
+$('scan-tailnet').addEventListener('click', () => loadFleet(true));
+window.addEventListener('scroll', syncNav, { passive: true });
+window.addEventListener('hashchange', route);
+document.addEventListener('visibilitychange', () => {
+  stopPolling();
+  startPolling();
+});
+route();
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js');
 </script>
 </body>

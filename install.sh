@@ -3,8 +3,7 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/SandunRathsara/tailpulse/main/install.sh | bash
 #
-# Installs into your home directory (no root needed), runs as a systemd user
-# service on 127.0.0.1, and publishes it to your tailnet if Tailscale is connected.
+# Installs into your home directory and runs as a user service on Linux or macOS.
 # Re-run it any time to update. Environment overrides:
 #   TAILPULSE_PORT=61210        local port (127.0.0.1 only)
 #   TAILPULSE_HTTPS_PORT=8456   tailnet HTTPS port
@@ -18,6 +17,8 @@ CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/tailpulse"
 CONF="$CONF_DIR/env"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 BIN_DIR="$HOME/.local/bin"
+OS="$(uname -s)"
+PLIST="$HOME/Library/LaunchAgents/io.tailpulse.agent.plist"
 
 if [[ -t 1 ]]; then B=$'\e[1m' G=$'\e[32m' Y=$'\e[33m' R=$'\e[31m' N=$'\e[0m'; else B="" G="" Y="" R="" N=""; fi
 step() { printf '%s==>%s %s\n' "$B" "$N" "$*"; }
@@ -25,10 +26,26 @@ ok()   { printf '%s✓%s %s\n' "$G" "$N" "$*"; }
 warn() { printf '%s!%s %s\n' "$Y" "$N" "$*" >&2; }
 die()  { printf '%s✗%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
 
-[[ "$(uname -s)" == Linux ]] || die "tailpulse supports Linux only."
+mode=hub
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --hub) mode=hub ;;
+    --peer) mode=peer ;;
+    -h|--help) echo "Usage: install.sh [--hub | --peer]"; exit 0 ;;
+    *) die "Unknown option: $1. See install.sh --help." ;;
+  esac
+  shift
+done
+
+[[ "$OS" == Linux || "$OS" == Darwin ]] || die "tailpulse supports Linux and macOS."
 [[ $EUID -ne 0 ]] || die "Run this as your normal user, not root. It installs into your home directory."
-command -v systemctl >/dev/null || die "systemd is required."
-systemctl --user show-environment >/dev/null 2>&1 || die "Can't reach your systemd user session. Log in directly (or over SSH) as $USER and try again."
+if [[ "$OS" == Linux ]]; then
+  command -v systemctl >/dev/null || die "systemd is required."
+  systemctl --user show-environment >/dev/null 2>&1 || die "Can't reach your systemd user session. Log in directly (or over SSH) as $USER and try again."
+else
+  command -v launchctl >/dev/null || die "launchctl is required."
+  DOMAIN="gui/$(id -u)"
+fi
 command -v python3 >/dev/null || die "python3 is required. Install it with your package manager."
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' || die "Python 3.8 or newer is required."
 
@@ -49,8 +66,13 @@ else
 fi
 
 # 2. Copy the app (keeps an existing venv across updates).
-systemctl --user stop tailpulse >/dev/null 2>&1 || true
-mkdir -p "$APP_DIR" "$CONF_DIR" "$UNIT_DIR" "$BIN_DIR"
+if [[ "$OS" == Linux ]]; then
+  systemctl --user stop tailpulse >/dev/null 2>&1 || true
+else
+  launchctl bootout "$DOMAIN/io.tailpulse.agent" >/dev/null 2>&1 ||
+    launchctl unload "$PLIST" >/dev/null 2>&1 || true
+fi
+mkdir -p "$APP_DIR" "$CONF_DIR" "$BIN_DIR"
 rm -rf "$APP_DIR/app"
 cp -r "$SRC/app" "$APP_DIR/app"
 install -m 755 "$SRC/bin/tailpulse" "$BIN_DIR/tailpulse"
@@ -81,13 +103,18 @@ else
 fi
 # A wrapper, not a symlink: a venv's python must be started by its real path.
 rm -f "$APP_DIR/python"
-printf '#!/bin/sh\nexec "%s" "$@"\n' "$PY" > "$APP_DIR/python"
+printf '#!/bin/bash\nexec %q "$@"\n' "$PY" > "$APP_DIR/python"
 chmod 755 "$APP_DIR/python"
 ok "Using $("$PY" -c 'import sys, psutil; print(f"Python {sys.version.split()[0]}, psutil {psutil.__version__}")')"
 
 # 4. Config: pick a free local port the first time.
 touch "$CONF"
-set_conf() { local t; t="$(mktemp)"; grep -v "^$1=" "$CONF" > "$t" || true; echo "$1=$2" >> "$t"; mv "$t" "$CONF"; }
+set_conf() {
+  local t; t="$(mktemp "$CONF_DIR/.env.XXXXXX")"
+  grep -v "^$1=" "$CONF" > "$t" || true
+  printf '%s=%s\n' "$1" "$2" >> "$t"
+  mv "$t" "$CONF"
+}
 port_free() { python3 -c 'import socket,sys; s=socket.socket(); s.bind(("127.0.0.1", int(sys.argv[1])))' "$1" 2>/dev/null; }
 if [[ -n "${TAILPULSE_PORT:-}" ]]; then set_conf TAILPULSE_PORT "$TAILPULSE_PORT"
 elif ! grep -q '^TAILPULSE_PORT=' "$CONF"; then
@@ -95,16 +122,25 @@ elif ! grep -q '^TAILPULSE_PORT=' "$CONF"; then
   set_conf TAILPULSE_PORT "$p"
 fi
 [[ -n "${TAILPULSE_HTTPS_PORT:-}" ]] && set_conf TAILPULSE_HTTPS_PORT "$TAILPULSE_HTTPS_PORT"
+if [[ "$mode" == peer ]]; then
+  set_conf TAILPULSE_HUB 0
+  set_conf TAILPULSE_BIND tailscale
+else
+  set_conf TAILPULSE_HUB "${TAILPULSE_HUB:-1}"
+  set_conf TAILPULSE_BIND "${TAILPULSE_BIND:-localhost}"
+fi
 
-# 5. systemd user service.
-cat > "$UNIT_DIR/tailpulse.service" <<EOF
+# 5. Start the user service.
+if [[ "$OS" == Linux ]]; then
+  mkdir -p "$UNIT_DIR"
+  cat > "$UNIT_DIR/tailpulse.service" <<EOF
 [Unit]
 Description=tailpulse - phone-first system monitor (https://github.com/$REPO)
 After=network-online.target
 
 [Service]
 EnvironmentFile=-$CONF
-ExecStart=$APP_DIR/python $APP_DIR/app/server.py
+ExecStart="$APP_DIR/python" "$APP_DIR/app/server.py"
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=yes
@@ -112,27 +148,87 @@ NoNewPrivileges=yes
 [Install]
 WantedBy=default.target
 EOF
-systemctl --user daemon-reload
-systemctl --user enable --now tailpulse >/dev/null 2>&1
-# Keep it running after logout and start it at boot.
-if [[ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" != yes ]]; then
-  loginctl enable-linger "$USER" >/dev/null 2>&1 \
-    || warn "Couldn't enable lingering. tailpulse will only run while you're logged in. Fix: sudo loginctl enable-linger $USER"
+  systemctl --user daemon-reload
+  systemctl --user enable --now tailpulse >/dev/null 2>&1
+  # Keep it running after logout and start it at boot.
+  if [[ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" != yes ]]; then
+    loginctl enable-linger "$USER" >/dev/null 2>&1 \
+      || warn "Couldn't enable lingering. tailpulse will only run while you're logged in. Fix: sudo loginctl enable-linger $USER"
+  fi
+else
+  LOG="$HOME/Library/Logs/tailpulse.log"
+  mkdir -p "$(dirname "$PLIST")" "$(dirname "$LOG")"
+  {
+    printf '#!/bin/bash\nCONF=%q\nAPP_DIR=%q\n' "$CONF" "$APP_DIR"
+    cat <<'EOF'
+set -a
+[ -f "$CONF" ] && . "$CONF"
+set +a
+exec "$APP_DIR/python" "$APP_DIR/app/server.py"
+EOF
+  } > "$APP_DIR/run.sh"
+  chmod 755 "$APP_DIR/run.sh"
+  python3 - "$PLIST" "$APP_DIR/run.sh" "$LOG" <<'PY'
+import plistlib
+import sys
+
+plist, launcher, log = sys.argv[1:]
+with open(plist, "wb") as f:
+    plistlib.dump({
+        "Label": "io.tailpulse.agent",
+        "ProgramArguments": [launcher],
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "StandardOutPath": log,
+        "StandardErrorPath": log,
+    }, f)
+PY
+  launchctl bootstrap "$DOMAIN" "$PLIST" || launchctl load -w "$PLIST"
 fi
 
 # 6. Wait until it answers.
 # shellcheck source=/dev/null
 . "$CONF"
-for _ in $(seq 1 20); do
-  python3 -c 'import sys, urllib.request; urllib.request.urlopen(f"http://127.0.0.1:{sys.argv[1]}/api/now", timeout=1)' "$TAILPULSE_PORT" 2>/dev/null && break
+ts_bin() {
+  command -v tailscale && return
+  local mac=/Applications/Tailscale.app/Contents/MacOS/Tailscale
+  if [[ "$OS" == Darwin && -x "$mac" ]]; then echo "$mac"; else return 1; fi
+}
+ready=0
+for ((attempt = 0; attempt < 20; attempt++)); do
+  if python3 - "$TAILPULSE_PORT" 2>/dev/null <<'PY'
+import sys
+from http.client import HTTPConnection
+
+conn = HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=1)
+conn.request("GET", "/api/now")
+sys.exit(conn.getresponse().status != 200)
+PY
+  then
+    ready=1
+    break
+  fi
   sleep 0.5
 done
-systemctl --user is-active --quiet tailpulse || die "The service failed to start. See: journalctl --user -u tailpulse"
+[[ "$ready" == 1 ]] || die "The service failed to answer. See: $BIN_DIR/tailpulse logs"
 ok "Service running on http://127.0.0.1:$TAILPULSE_PORT"
 
 # 7. Publish to the tailnet if Tailscale is connected.
 echo
-"$BIN_DIR/tailpulse" share || true
+if [[ "$mode" == peer ]]; then
+  ts_ip=""
+  if ts="$(ts_bin)"; then
+    ts_ip="$("$ts" ip -4 2>/dev/null | head -n 1)" || true
+  fi
+  if [[ -n "$ts_ip" ]]; then
+    echo "  Peer endpoint: ${B}http://$ts_ip:$TAILPULSE_PORT${N}"
+    echo "  Your hub can auto-discover this peer. No 'tailscale serve' needed."
+  else
+    echo "  Connect Tailscale, then run 'tailpulse restart' and 'tailpulse url' for the peer endpoint."
+  fi
+else
+  "$BIN_DIR/tailpulse" share || true
+fi
 
 case ":$PATH:" in *":$BIN_DIR:"*) ;; *) echo; warn "$BIN_DIR is not on your PATH. Add it to use the 'tailpulse' command." ;; esac
 echo

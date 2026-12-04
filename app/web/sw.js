@@ -1,7 +1,7 @@
 // tailpulse service worker: caches the app shell so it opens instantly (and shows
 // "Offline" instead of a browser error page when the laptop is unreachable).
 // Live data under /api/ is never cached.
-const CACHE = 'tailpulse-v1';
+const CACHE = 'tailpulse-v3';
 const SHELL = ['/', '/manifest.webmanifest', '/icon-180.png', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', e => {

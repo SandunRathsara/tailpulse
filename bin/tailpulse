@@ -9,20 +9,23 @@ CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/tailpulse"
 CONF="$CONF_DIR/env"
 UNIT="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/tailpulse.service"
 DEFAULT_HTTPS_PORT=8456
+OS="$(uname -s)"
+PLIST="$HOME/Library/LaunchAgents/io.tailpulse.agent.plist"
+DOMAIN="gui/$(id -u)"
+SERVICE="$DOMAIN/io.tailpulse.agent"
 
 if [[ -t 1 ]]; then B=$'\e[1m' G=$'\e[32m' Y=$'\e[33m' R=$'\e[31m' D=$'\e[2m' N=$'\e[0m'; else B="" G="" Y="" R="" D="" N=""; fi
 ok()   { printf '%s✓%s %s\n' "$G" "$N" "$*"; }
 warn() { printf '%s!%s %s\n' "$Y" "$N" "$*" >&2; }
 die()  { printf '%s✗%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
 
-TAILPULSE_PORT=61210
-TAILPULSE_HTTPS_PORT=""
 # shellcheck source=/dev/null
 [[ -f "$CONF" ]] && . "$CONF"
+TAILPULSE_PORT="${TAILPULSE_PORT:-61210}"
 
 set_conf() { # set_conf KEY VALUE
   mkdir -p "$CONF_DIR"; touch "$CONF"
-  local tmp; tmp="$(mktemp)"
+  local tmp; tmp="$(mktemp "$CONF_DIR/.env.XXXXXX")"
   grep -v "^$1=" "$CONF" > "$tmp" || true
   echo "$1=$2" >> "$tmp"
   mv "$tmp" "$CONF"
@@ -30,10 +33,16 @@ set_conf() { # set_conf KEY VALUE
 
 # --- Tailscale helpers ------------------------------------------------------
 
+ts_bin() {
+  command -v tailscale && return
+  local mac=/Applications/Tailscale.app/Contents/MacOS/Tailscale
+  if [[ "$OS" == Darwin && -x "$mac" ]]; then echo "$mac"; else return 1; fi
+}
+
 # Prints "<state> <dns-name> <https-enabled:0|1>", or nothing if tailscale is missing.
 ts_info() {
-  command -v tailscale >/dev/null || return 0
-  tailscale status --json 2>/dev/null | python3 -c '
+  local ts; ts="$(ts_bin)" || return 0
+  "$ts" status --json 2>/dev/null | python3 -c '
 import json, sys
 try:
     d = json.load(sys.stdin)
@@ -46,7 +55,7 @@ print(d.get("BackendState", "?"), name or "-", 1 if d.get("CertDomains") else 0)
 
 # Prints the proxy target configured for HTTPS port $1 (empty if unused).
 ts_target() {
-  tailscale serve status --json 2>/dev/null | python3 -c '
+  "$(ts_bin)" serve status --json 2>/dev/null | python3 -c '
 import json, sys
 port = sys.argv[1]
 try:
@@ -63,11 +72,20 @@ if port in (d.get("TCP") or {}):
 }
 
 ts_version_ok() { # tailscale serve --bg needs >= 1.52
-  local v; v="$(tailscale version 2>/dev/null | head -1)"
+  local v; v="$("$(ts_bin)" version 2>/dev/null | head -n 1)"
   python3 -c 'import sys; v=[int(x) for x in sys.argv[1].split("-")[0].split(".")[:2]]; sys.exit(0 if v >= [1, 52] else 1)' "$v" 2>/dev/null
 }
 
 local_target() { echo "http://127.0.0.1:$TAILPULSE_PORT"; }
+
+peer_url() {
+  [[ "${TAILPULSE_BIND:-}" == tailscale ]] || return 1
+  local ts ip
+  ts="$(ts_bin)" || return 1
+  ip="$("$ts" ip -4 2>/dev/null | head -n 1)" || return 1
+  [[ -n "$ip" ]] || return 1
+  echo "http://$ip:$TAILPULSE_PORT"
+}
 
 cmd_share() {
   local info state name https
@@ -75,16 +93,16 @@ cmd_share() {
   if [[ -z "$info" ]]; then
     warn "Tailscale is not installed, so tailpulse is only available on this machine:"
     echo "    $(local_target)"
-    echo "  Install Tailscale (https://tailscale.com/download), run 'sudo tailscale up', then 'tailpulse share'."
+    echo "  Install and connect Tailscale (https://tailscale.com/download), then run 'tailpulse share'."
     return 1
   fi
   read -r state name https <<<"$info"
   if [[ "$state" != "Running" ]]; then
     warn "Tailscale is installed but not connected (state: $state)."
-    echo "  Run 'sudo tailscale up', then 'tailpulse share'. Until then: $(local_target)"
+    echo "  Connect Tailscale, then run 'tailpulse share'. Until then: $(local_target)"
     return 1
   fi
-  ts_version_ok || die "tailscale $(tailscale version | head -1) is too old; tailpulse needs 1.52 or newer."
+  ts_version_ok || die "tailscale $("$(ts_bin)" version | head -n 1) is too old; tailpulse needs 1.52 or newer."
   if [[ "$https" != 1 ]]; then
     warn "HTTPS certificates are not enabled for your tailnet."
     echo "  Turn on MagicDNS and HTTPS: https://login.tailscale.com/admin/dns"
@@ -98,22 +116,25 @@ cmd_share() {
     target="$(ts_target "$port")"
     [[ -z "$target" || "$target" == "$want" ]] || die "Tailscale HTTPS port $port is already used by $target. Set another with: tailpulse share --port <port>"
   else
-    for port in $(seq "$DEFAULT_HTTPS_PORT" $((DEFAULT_HTTPS_PORT + 40))); do
+    for ((port = DEFAULT_HTTPS_PORT; port <= DEFAULT_HTTPS_PORT + 40; port++)); do
       target="$(ts_target "$port")"
       [[ -z "$target" || "$target" == "$want" ]] && break
     done
+    ((port <= DEFAULT_HTTPS_PORT + 40)) || die "No free Tailscale HTTPS port found. Set one with: tailpulse share --port <port>"
   fi
 
   local out
-  if ! out="$(tailscale serve --bg --yes --https="$port" "$want" 2>&1)" && \
-     ! out="$(tailscale serve --bg --https="$port" "$want" 2>&1)"; then
-    if grep -qiE 'access denied|permission|operator' <<<"$out"; then
-      warn "Tailscale needs permission to let your user publish services. Run once:"
-      echo "    sudo tailscale set --operator=\$USER"
-      echo "  then 'tailpulse share'."
-      return 1
+  if [[ "$target" != "$want" ]]; then
+    if ! out="$("$(ts_bin)" serve --bg --yes --https="$port" "$want" 2>&1)" && \
+       ! out="$("$(ts_bin)" serve --bg --https="$port" "$want" 2>&1)"; then
+      if grep -qiE 'access denied|permission|operator' <<<"$out"; then
+        warn "Tailscale needs permission to let your user publish services. Run once:"
+        echo "    sudo \"$(ts_bin)\" set --operator=\$USER"
+        echo "  then 'tailpulse share'."
+        return 1
+      fi
+      die "tailscale serve failed: $out"
     fi
-    die "tailscale serve failed: $out"
   fi
   set_conf TAILPULSE_HTTPS_PORT "$port"
   ok "Published to your tailnet (tailnet only, not public):"
@@ -125,19 +146,20 @@ cmd_share() {
 
 cmd_unshare() {
   local port="${TAILPULSE_HTTPS_PORT:-}"
-  if [[ -z "$port" ]] || ! command -v tailscale >/dev/null; then ok "Not published to the tailnet."; return 0; fi
+  if [[ -z "$port" ]] || ! ts_bin >/dev/null; then ok "Not published to the tailnet."; return 0; fi
   if [[ "$(ts_target "$port")" == "$(local_target)" ]]; then
-    tailscale serve --https="$port" off >/dev/null 2>&1 || warn "Could not remove tailscale serve on port $port"
+    "$(ts_bin)" serve --https="$port" off >/dev/null 2>&1 || warn "Could not remove tailscale serve on port $port"
   fi
   set_conf TAILPULSE_HTTPS_PORT ""
   ok "Removed from your tailnet. Still running locally at $(local_target)"
 }
 
 cmd_url() {
-  local info state name https port="${TAILPULSE_HTTPS_PORT:-}"
+  peer_url && return 0
+  local info name port="${TAILPULSE_HTTPS_PORT:-}"
   info="$(ts_info)"
   if [[ -n "$info" && -n "$port" ]]; then
-    read -r state name https <<<"$info"
+    read -r _ name _ <<<"$info"
     if [[ "$(ts_target "$port")" == "$(local_target)" ]]; then
       echo "https://$name:$port"; return 0
     fi
@@ -145,21 +167,216 @@ cmd_url() {
   local_target
 }
 
+service_active() {
+  if [[ "$OS" == Darwin ]]; then
+    launchctl print "$SERVICE" 2>/dev/null | grep -E '^[[:space:]]*state = running[[:space:]]*$' >/dev/null
+  else
+    systemctl --user is-active --quiet tailpulse
+  fi
+}
+
+cmd_restart() {
+  if [[ "$OS" == Darwin ]]; then
+    if ! launchctl kickstart -k "$SERVICE"; then
+      launchctl unload "$PLIST" >/dev/null 2>&1 || true
+      launchctl load -w "$PLIST"
+    fi
+  else
+    systemctl --user restart tailpulse
+  fi
+  ok "Restarted."
+}
+
 cmd_status() {
-  if systemctl --user is-active --quiet tailpulse; then ok "tailpulse is running"; else warn "tailpulse is not running (journalctl --user -u tailpulse)"; fi
+  if service_active; then ok "tailpulse is running"; else warn "tailpulse is not running (see 'tailpulse logs')"; fi
   echo "  local:   $(local_target)"
   local u; u="$(cmd_url)"
-  if [[ "$u" == https://* ]]; then echo "  tailnet: $u"; else echo "  tailnet: not published (run 'tailpulse share')"; fi
+  if [[ "$u" != "$(local_target)" ]]; then
+    echo "  tailnet: $u"
+  elif [[ "${TAILPULSE_BIND:-}" == tailscale ]]; then
+    echo "  tailnet: connect Tailscale to get the peer endpoint"
+  else
+    echo "  tailnet: not published (run 'tailpulse share')"
+  fi
 }
 
 cmd_uninstall() {
   cmd_unshare || true
-  systemctl --user disable --now tailpulse >/dev/null 2>&1 || true
-  rm -f "$UNIT"
-  systemctl --user daemon-reload || true
+  if [[ "$OS" == Darwin ]]; then
+    launchctl bootout "$SERVICE" >/dev/null 2>&1 ||
+      launchctl unload "$PLIST" >/dev/null 2>&1 || true
+    rm -f "$PLIST"
+  else
+    systemctl --user disable --now tailpulse >/dev/null 2>&1 || true
+    rm -f "$UNIT"
+    systemctl --user daemon-reload || true
+  fi
   rm -rf "$APP_DIR" "$CONF_DIR"
   rm -f "$0"
   ok "tailpulse uninstalled."
+}
+
+cmd_peers() {
+  local action="${1:-list}" value="" name="" endpoint
+  if [[ $# -gt 0 ]]; then shift; fi
+  case "$action" in
+    list) [[ $# -eq 0 ]] || die "Usage: tailpulse peers list" ;;
+    add)
+      [[ -n "${1:-}" ]] || die "Usage: tailpulse peers add <host-or-url> [--name <alias>]"
+      value="$1"; shift
+      if [[ $# -gt 0 ]]; then
+        [[ $# -eq 2 && "$1" == --name && -n "$2" ]] || die "Usage: tailpulse peers add <host-or-url> [--name <alias>]"
+        name="$2"
+      fi ;;
+    remove|hide|unhide)
+      [[ $# -eq 1 && -n "$1" ]] || die "Usage: tailpulse peers $action <id-or-host>"
+      value="$1" ;;
+    *) die "Usage: tailpulse peers [list|add|remove|hide|unhide]" ;;
+  esac
+  endpoint="$(local_target)"
+  python3 - "${TAILPULSE_PEERS_FILE:-$CONF_DIR/peers.json}" "$endpoint" "$action" "$value" "$name" <<'PY'
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import sys
+from tempfile import NamedTemporaryFile
+from urllib.parse import urlsplit, urlunsplit
+from urllib.request import ProxyHandler, build_opener
+
+path, endpoint, action, value, name = sys.argv[1:]
+path = Path(path).expanduser()
+opener = build_opener(ProxyHandler({}))
+
+
+def devices(query=""):
+    try:
+        with opener.open(endpoint + "/api/devices" + query, timeout=2) as response:
+            return json.load(response)
+    except (OSError, ValueError):
+        return None
+
+
+def table(rows):
+    columns = ("NAME", "OS", "STATUS", "CPU", "MEM", "SOURCE")
+    widths = [max(map(len, col)) for col in zip(columns, *rows)]
+    for row in [columns, *rows]:
+        print("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip())
+    print(f"{len(rows)} device(s)")
+
+
+def device_row(device):
+    metrics = device.get("now") or device
+
+    def percent(value):
+        if isinstance(value, dict):
+            value = value.get("percent", value.get("pct"))
+        return f"{value:g}%" if isinstance(value, (int, float)) else str(value or "-")
+
+    status = device.get("status")
+    if status is None and "online" in device:
+        status = "online" if device["online"] else "offline"
+    return (
+        str(device.get("name") or device.get("hostname") or device.get("id") or "-"),
+        str(device.get("os") or device.get("os_type") or "-"),
+        str(status or "-"),
+        percent(metrics.get("cpu_pct", metrics.get("cpu"))),
+        percent(metrics.get("mem_pct", metrics.get("mem", metrics.get("memory")))),
+        str(device.get("source") or "-"),
+    )
+
+
+def host(url):
+    return urlsplit(url).hostname or ""
+
+
+def normalized_url(value):
+    if re.search(r"[\s\\?#]", value):
+        raise ValueError("expected an HTTP(S) URL or host without a query or fragment")
+    if re.match(r"^https?://", value, re.I):
+        parts = urlsplit(value)
+        netloc = parts.netloc
+    else:
+        try:
+            if ipaddress.ip_address(value).version == 6:
+                value = f"[{value}]"
+        except ValueError:
+            pass
+        parts = urlsplit("http://" + value)
+        netloc = parts.netloc + (":61210" if parts.port is None else "")
+    if not parts.hostname or parts.username is not None:
+        raise ValueError("expected an HTTP(S) URL or a host")
+    if parts.port == 0 or parts.netloc.endswith(":"):
+        raise ValueError("invalid port")
+    return urlunsplit((parts.scheme, netloc.lower(), parts.path.rstrip("/"), parts.query, ""))
+
+
+try:
+    if action == "list":
+        live = devices()
+        if isinstance(live, dict):
+            live = live.get("devices")
+        if isinstance(live, list):
+            table([device_row(device) for device in live])
+            sys.exit(0)
+
+    try:
+        config = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        config = {"auto_discover": True}
+    peers = config.setdefault("peers", [])
+    ignore = config.setdefault("ignore", [])
+
+    if action == "list":
+        print("The service is stopped or the devices API is unavailable. Configured peers:")
+        for peer in peers:
+            print(f"  {peer['id']}  {peer['name']}  {peer['url']}")
+        print(f"{len(peers)} configured peer(s)")
+        sys.exit(0)
+
+    key = value.casefold()
+    if action == "add":
+        url = normalized_url(value.strip())
+        hostname = host(url)
+        name = name or hostname
+        ident = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+        ident = ident or re.sub(r"[^a-z0-9]+", "-", hostname.lower()).strip("-")
+        if not ident:
+            raise ValueError("use --name with at least one ASCII letter or digit")
+        if ident == "local":
+            raise ValueError("use --name to give this peer an ID other than 'local'")
+        peers[:] = [p for p in peers if p["id"] != ident and p["url"].rstrip("/").casefold() != url.casefold()]
+        peers.append({"id": ident, "name": name, "url": url})
+        ignore[:] = [item for item in ignore if item.casefold() not in {hostname.casefold(), ident, key}]
+    elif action == "remove":
+        trimmed = key.rstrip("/")
+        peers[:] = [
+            p for p in peers if trimmed not in {
+                p["id"].casefold(), p["name"].casefold(),
+                host(p["url"]).casefold(), p["url"].rstrip("/").casefold(),
+            }
+        ]
+    elif action == "hide":
+        if key not in {item.casefold() for item in ignore}:
+            ignore.append(value)
+    else:
+        ignore[:] = [item for item in ignore if item.casefold() != key]
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as temp:
+        try:
+            json.dump(config, temp, indent=2, ensure_ascii=False)
+            temp.write("\n")
+            temp.close()
+            os.replace(temp.name, path)
+        finally:
+            if os.path.exists(temp.name):
+                os.unlink(temp.name)
+    devices("?refresh=1")
+except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+    sys.exit(f"Couldn't manage peers in {path}: {error}")
+PY
 }
 
 usage() {
@@ -172,6 +389,7 @@ Usage: tailpulse <command>
   url               Print the URL to open on your phone
   share [--port N]  Publish to your tailnet with 'tailscale serve' (HTTPS, tailnet only)
   unshare           Stop publishing to the tailnet (keeps running locally)
+  peers [list|add|remove|hide|unhide]  Manage peers
   logs              Follow the service logs
   restart           Restart the service
   update            Update to the latest version
@@ -192,9 +410,16 @@ case "${1:-help}" in
     fi
     cmd_share ;;
   unshare) cmd_unshare ;;
-  logs) exec journalctl --user -u tailpulse -f ;;
-  restart) systemctl --user restart tailpulse && ok "Restarted." ;;
-  update) curl -fsSL "https://raw.githubusercontent.com/$REPO/main/install.sh" | bash ;;
+  peers) shift; cmd_peers "$@" ;;
+  logs)
+    if [[ "$OS" == Darwin ]]; then exec tail -n 50 -f "$HOME/Library/Logs/tailpulse.log"; fi
+    exec journalctl --user -u tailpulse -f ;;
+  restart) cmd_restart ;;
+  update)
+    mode=--hub
+    if [[ "${TAILPULSE_HUB:-}" == 0 && "${TAILPULSE_BIND:-}" == tailscale ]]; then mode=--peer; fi
+    curl -fsSL "https://raw.githubusercontent.com/$REPO/main/install.sh" |
+      TAILPULSE_HUB="${TAILPULSE_HUB:-1}" TAILPULSE_BIND="${TAILPULSE_BIND:-localhost}" bash -s -- "$mode" ;;
   uninstall) cmd_uninstall ;;
   version|--version|-v) "$APP_DIR/python" "$APP_DIR/app/server.py" --version 2>/dev/null || echo unknown ;;
   help|-h|--help) usage ;;

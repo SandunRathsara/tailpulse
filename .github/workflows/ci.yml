@@ -6,27 +6,111 @@ on:
 
 jobs:
   check:
-    runs-on: ubuntu-22.04  # still has Python 3.8 in the toolcache
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            python: "3.8"
+          - runner: macos-latest
+            python: "3.12"
+          - runner: windows-latest
+            python: "3.12"
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - name: ShellCheck
+        if: runner.os == 'Linux'
         run: shellcheck install.sh bin/tailpulse
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.8"
-      - name: Server compiles on Python 3.8
-        run: python -m py_compile app/server.py
+          python-version: ${{ matrix.python }}
+      - name: Compile Python files
+        run: python -m py_compile app/metrics.py app/hub.py app/server.py tests/test_tailpulse.py
+      - name: Unit and integration tests
+        run: python -m unittest discover -s tests -v
+      - name: Validate PowerShell syntax
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($file in 'install.ps1', 'bin/tailpulse.ps1') {
+            $tokens = $null
+            $errors = $null
+            $path = (Resolve-Path -LiteralPath $file).Path
+            [void][System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+            if ($errors.Count) {
+              throw ("Parse errors in ${file}:`n" + ($errors -join "`n"))
+            }
+            Write-Host "Parsed $file"
+          }
       - name: Smoke test (demo mode)
+        shell: python
+        timeout-minutes: 1
+        env:
+          TAILPULSE_HOST: "127.0.0.1"
+          TAILPULSE_PORT: "0"
+          TAILPULSE_BIND: localhost
         run: |
-          python app/server.py --demo &
-          sleep 2
-          for p in / /manifest.webmanifest /sw.js /icon-192.png /api/now /api/history; do
-            curl -fsS -o /dev/null "http://127.0.0.1:61210$p" && echo "ok $p"
-          done
-          curl -fsS http://127.0.0.1:61210/api/now | python -c "import json,sys; d=json.load(sys.stdin); assert d['host'] and 'cpu' in d"
+          import http.client
+          import json
+          import re
+          import subprocess
+          import sys
+
+          with subprocess.Popen(
+              [sys.executable, "app/server.py", "--demo"], stdout=subprocess.PIPE, text=True
+          ) as process:
+              try:
+                  startup = process.stdout.readline().strip()
+                  print(startup)
+                  port = int(re.search(r"http://127[.]0[.]0[.]1:(\d+)", startup).group(1))
+                  paths = {
+                      "/": 200,
+                      "/manifest.webmanifest": 200,
+                      "/sw.js": 200,
+                      "/icon-192.png": 200,
+                      "/api/now": 200,
+                      "/api/history": 200,
+                      "/api/devices": 200,
+                      "/api/devices/local/now": 200,
+                      "/api/devices/local/history": 200,
+                      "/api/devices/nonexistent/now": 404,
+                  }
+                  connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                  try:
+                      for path, expected in paths.items():
+                          connection.request("GET", path)
+                          with connection.getresponse() as response:
+                              body = response.read()
+                              assert response.status == expected, (path, response.status)
+                          if path == "/api/now":
+                              data = json.loads(body)
+                              assert data["host"] and 0 <= data["cpu"] <= 100
+                          print(expected, path)
+                  finally:
+                      connection.close()
+              finally:
+                  process.terminate()
       - name: Smoke test (real data)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          TAILPULSE_HOST: "127.0.0.1"
+          TAILPULSE_BIND: localhost
+          TAILPULSE_PEERS_FILE: ${{ runner.temp }}/tailpulse-smoke-peers.json
         run: |
-          pip install psutil
+          python -m pip install psutil
           TAILPULSE_PORT=61299 python app/server.py &
-          sleep 4
-          curl -fsS http://127.0.0.1:61299/api/now | python -c "import json,sys; d=json.load(sys.stdin); assert 0 <= d['cpu'] <= 100; print(d['host'], d['cpu'], d['mem']['percent'])"
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            if body="$(curl -fsS --max-time 2 http://127.0.0.1:61299/api/now 2>/dev/null)" && \
+               python -c "import json,sys; d=json.loads(sys.argv[1]); sys.exit(0 if 'cpu' in d else 1)" "$body"; then
+              break
+            fi
+            sleep 0.5
+          done
+          curl -fsS --max-time 5 http://127.0.0.1:61299/api/now |
+            python -c "import json,sys; d=json.load(sys.stdin); assert 0 <= d['cpu'] <= 100; print(d['host'], d['cpu'], d['mem']['percent'])"
+          curl -fsS --max-time 5 http://127.0.0.1:61299/api/devices |
+            python -c "import json,sys; d=json.load(sys.stdin); assert d['devices'][0]['is_local'] and d['devices'][0]['now']['host']; print('ok /api/devices')"
