@@ -128,24 +128,35 @@ class Server(ThreadingHTTPServer):
         super().__init__(address, handler)
 
 
+def start_listener(ip, primary):
+    try:
+        listener = Server((ip, primary.server_port), Handler, primary.hub)
+    except OSError:
+        return None  # Tailscale may report the address before it's ready to bind.
+    try:
+        threading.Thread(target=listener.serve_forever, daemon=True).start()
+    except RuntimeError:  # The system can refuse to start a thread.
+        listener.server_close()
+        raise
+    return listener
+
+
 def watch_tailscale_listener(primary, stop):
     listener = None
     try:
         while not stop.is_set():
-            ip = metrics.detect_tailscale_ipv4()
-            if not metrics.is_tailscale_ipv4(ip):
-                ip = None
-            if listener is not None and listener.server_address[0] != ip:
-                listener.shutdown()
-                listener.server_close()
-                listener = None
-            if ip and listener is None and not stop.is_set():
-                try:
-                    listener = Server((ip, primary.server_port), Handler, primary.hub)
-                except OSError:
-                    pass  # Tailscale may report the address before it's ready to bind.
-                else:
-                    threading.Thread(target=listener.serve_forever, daemon=True).start()
+            try:
+                ip = metrics.detect_tailscale_ipv4()
+                # A lookup can fail on a busy machine, so only a new address replaces the listener.
+                if metrics.is_tailscale_ipv4(ip) and not stop.is_set():
+                    if listener is not None and listener.server_address[0] != ip:
+                        listener.shutdown()
+                        listener.server_close()
+                        listener = None
+                    if listener is None:
+                        listener = start_listener(ip, primary)
+            except Exception:
+                metrics.log_exception("Tailscale listener")
             stop.wait(5)
     finally:
         if listener is not None:

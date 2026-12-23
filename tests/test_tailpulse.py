@@ -1,5 +1,7 @@
 """Exercise platform metrics, peer collection, and the HTTP API."""
+import contextlib
 import http.client
+import io
 import json
 import socket
 import subprocess
@@ -199,15 +201,39 @@ class MetricsTests(unittest.TestCase):
                     self.assertEqual(http.call_args, call(str(target)))
                     client.request.assert_called_once_with("GET", "/containers/json?all=1")
 
+    def set_processes(self, *rows, end=None):
+        """Fake psutil.process_iter(), which reads attributes inside its generator."""
+        def process(pid, name, cpu):
+            info = {"name": name, "cpu_percent": cpu, "memory_info": SimpleNamespace(rss=8192)}
+            # An exception in place of the name is raised when the process is read.
+            return SimpleNamespace(pid=pid, as_dict=Mock(
+                side_effect=name if isinstance(name, Exception) else None, return_value=info,
+            ))
+
+        def process_iter(attrs=None):
+            for row in rows:
+                item = process(*row)
+                if attrs is not None:
+                    item.info = item.as_dict(attrs)
+                yield item
+            if end is not None:
+                raise end
+
+        self.psutil.NoSuchProcess = self.psutil.AccessDenied = RuntimeError
+        self.psutil.process_iter = process_iter
+
+    def test_top_processes_survive_psutil_system_error(self):
+        first, last = ({"name": name, "cpu": cpu, "mem": 8192} for name, cpu in (("first", 30), ("last", 20)))
+        with self.subTest("one process"):
+            self.set_processes((1, "first", 30), (2, SystemError("proc_cmdline"), 0), (3, "last", 20))
+            self.assertEqual(metrics.top_processes(self.psutil, ncpu=1), [first, last])
+        with self.subTest("iteration"):
+            self.set_processes((1, "first", 30), end=SystemError("pids"))
+            self.assertEqual(metrics.top_processes(self.psutil, ncpu=1), [first])
+
     def test_windows_top_processes_omit_idle(self):
         self.system.return_value = "Windows"
-        self.psutil.NoSuchProcess = self.psutil.AccessDenied = RuntimeError
-        self.psutil.process_iter.return_value = [
-            SimpleNamespace(pid=pid, info={"name": name, "cpu_percent": cpu, "memory_info": SimpleNamespace(rss=8192)})
-            for pid, name, cpu in (
-                (0, "Idle", 400), (9, "System Idle Process", 350), (10, "browser.exe", 80),
-            )
-        ]
+        self.set_processes((0, "Idle", 400), (9, "System Idle Process", 350), (10, "browser.exe", 80))
         self.assertEqual(metrics.top_processes(self.psutil, ncpu=4), [
             {"name": "browser.exe", "cpu": 20.0, "mem": 8192},
         ])
@@ -456,6 +482,41 @@ class HubTests(unittest.TestCase):
         self.assertEqual((peer.failures, peer.next_poll), (0, 0))
         self.assertEqual([point["t"] for point in self.hub.get_device_history("lab")], [98, 100, 102, 104, 106])
 
+    def run_loop(self, loop, passes):
+        """Run a hub loop for a number of passes and return what it logged."""
+        class Done(BaseException):
+            pass
+
+        self.clock.sleep = Mock(side_effect=[None] * passes + [Done])
+        stderr = io.StringIO()
+        with patch.dict(metrics._logged, clear=True), contextlib.redirect_stderr(stderr):
+            self.assertRaises(Done, loop)
+        return stderr.getvalue()
+
+    def test_sampling_continues_after_exceptions(self):
+        self.hub.sampler.sample = Mock(side_effect=[
+            dict(self.snapshot, t=1), SystemError("first"), ValueError("second"), dict(self.snapshot, t=4),
+        ])
+        log = self.run_loop(self.hub._sample_loop, 4)
+        self.assertEqual([point["t"] for point in self.hub.get_local_history()], [1, 4])
+        self.assertIn("SystemError: first", log)
+        self.assertNotIn("second", log)
+
+    def test_polling_and_discovery_continue_when_threads_cannot_start(self):
+        self.configure(auto_discover=False, peers=[{"id": "lab", "url": self.url}])
+        self.discover({})
+        peer = self.hub._devices["lab"]
+        with patch.object(hub.ThreadPoolExecutor, "submit", side_effect=RuntimeError("can't start new thread")):
+            log = self.run_loop(self.hub._poll_loop, 2)
+        self.assertIn("can't start new thread", log)
+        self.assertFalse(peer.polling)
+
+        self.hub._refresh.wait = lambda timeout: self.clock.sleep(timeout)
+        with patch.object(self.hub, "_discover", side_effect=RuntimeError("can't start new thread")) as discover:
+            log = self.run_loop(self.hub._discovery_loop, 2)
+        self.assertIn("can't start new thread", log)
+        self.assertEqual(discover.call_count, 3)
+
     def test_negative_probe_cache_expires_and_refresh_clears_it(self):
         self.configure()
         status = {"Peer": {"peer-key": {
@@ -512,6 +573,64 @@ class HubTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.set_response("/api/now", bad)
                 self.assertIsNone(self.hub._fetch_now(self.url, 2))
+
+
+class TailscaleListenerTests(unittest.TestCase):
+    def watch(self, *lookups):
+        """Run one watcher pass per lookup; return the addresses that answer after each."""
+        opened, answering, results = [], [], iter(lookups)
+
+        class LoopbackServer(server.Server):
+            """Listen on loopback while reporting the requested Tailscale address."""
+            def __init__(self, address, handler, hub):
+                super().__init__(("127.0.0.1", 0), handler, hub)
+                self.server_address = address
+                opened.append(self)
+
+            def server_close(self):
+                super().server_close()
+                opened.remove(self)
+
+        def lookup():
+            result = next(results)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        def end_pass(timeout):
+            answers = []
+            for listener in opened:
+                connection = http.client.HTTPConnection("127.0.0.1", listener.server_port, timeout=3)
+                try:
+                    connection.request("GET", "/api/now")
+                    with connection.getresponse() as response:
+                        response.read()
+                        self.assertEqual(response.status, 200)
+                finally:
+                    connection.close()
+                answers.append(listener.server_address[0])
+            answering.append(answers)
+
+        stop = SimpleNamespace(is_set=lambda: len(answering) == len(lookups), wait=end_pass)
+        primary = SimpleNamespace(server_port=61210, hub=hub.Hub(demo_mode=True))
+        with patch.object(server, "Server", LoopbackServer), patch.object(
+            metrics, "detect_tailscale_ipv4", lookup,
+        ), patch.dict(metrics._logged, clear=True), contextlib.redirect_stderr(io.StringIO()):
+            server.watch_tailscale_listener(primary, stop)
+        self.assertEqual(opened, [])
+        return answering
+
+    def test_listener_survives_failed_lookups(self):
+        ip = "100.64.0.1"
+        self.assertEqual(self.watch(None, ip, None, None, "", None, None, ip), [[]] + [[ip]] * 7)
+
+    def test_listener_survives_lookup_exception(self):
+        ip = "100.64.0.1"
+        self.assertEqual(self.watch(ip, RuntimeError("lookup"), ip), [[ip]] * 3)
+
+    def test_listener_follows_address_change(self):
+        old, new = "100.64.0.1", "100.64.0.2"
+        self.assertEqual(self.watch(old, None, new, None), [[old], [old], [new], [new]])
 
 
 class ServerTests(unittest.TestCase):

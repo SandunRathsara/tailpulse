@@ -298,7 +298,10 @@ class Hub:
                     for device_id, snapshot in snapshots.items():
                         self._devices[device_id].update(snapshot, t)
             else:
-                self._update_local(self.sampler.sample())
+                try:
+                    self._update_local(self.sampler.sample())
+                except Exception:
+                    metrics.log_exception("sampling")
             delay = max(0, metrics.INTERVAL - (time.monotonic() - started))
 
     def get_local_now(self):
@@ -353,6 +356,8 @@ class Hub:
             started = time.monotonic()
             try:
                 self._discover(generation)
+            except Exception:
+                metrics.log_exception("discovery")
             finally:
                 with self._lock:
                     self._discovering = False
@@ -527,7 +532,12 @@ class Hub:
                     for peer in due:
                         peer.polling = True
                 for peer in due:
-                    pool.submit(self._poll_peer, peer)
+                    try:
+                        pool.submit(self._poll_peer, peer)
+                    except RuntimeError:  # The system can refuse to start a thread.
+                        with self._lock:
+                            peer.polling = False
+                        metrics.log_exception("polling")
                 time.sleep(metrics.INTERVAL)
 
     def _poll_peer(self, peer):

@@ -16,10 +16,11 @@ import socket
 import subprocess
 import sys
 import time
+import traceback
 import uuid
 from pathlib import Path
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 INTERVAL = 2.0
 HISTORY_LEN = 150
 TAILSCALE_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
@@ -41,6 +42,17 @@ def _subprocess_kwargs():
     if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
         return {"creationflags": subprocess.CREATE_NO_WINDOW}
     return {}
+
+
+_logged = {}
+
+
+def log_exception(source):
+    """Log the current exception, at most once a minute per source."""
+    now = time.monotonic()
+    if now - _logged.get(source, -math.inf) >= 60:
+        _logged[source] = now
+        print(f"tailpulse: {source} failed\n{traceback.format_exc()}", file=sys.stderr, flush=True)
 
 
 def command_output(args, timeout):
@@ -455,11 +467,13 @@ def disks(psutil):
 def top_processes(psutil, ncpu, n=6):
     procs = []
     windows = os_type() == "windows"
-    errors = (psutil.NoSuchProcess, psutil.AccessDenied, OSError)
+    # psutil can raise SystemError when macOS refuses to return a command line.
+    errors = (psutil.NoSuchProcess, psutil.AccessDenied, OSError, SystemError)
     try:
-        for process in psutil.process_iter(["name", "cpu_percent", "memory_info"]):
+        # Read each process here: an error inside process_iter() would end the iteration.
+        for process in psutil.process_iter():
             try:
-                info = process.info
+                info = process.as_dict(["name", "cpu_percent", "memory_info"])
                 if info["cpu_percent"] is None or (windows and (
                     process.pid == 0 or (info["name"] or "").lower() == "system idle process"
                 )):
