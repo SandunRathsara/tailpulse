@@ -493,6 +493,12 @@ class HubTests(unittest.TestCase):
             self.assertRaises(Done, loop)
         return stderr.getvalue()
 
+    def test_logging_survives_a_failed_write(self):
+        with patch.dict(metrics._logged, clear=True), patch.object(
+            metrics.sys, "stderr", Mock(write=Mock(side_effect=OSError("disk full"))),
+        ):
+            metrics.log_exception("test")
+
     def test_sampling_continues_after_exceptions(self):
         self.hub.sampler.sample = Mock(side_effect=[
             dict(self.snapshot, t=1), SystemError("first"), ValueError("second"), dict(self.snapshot, t=4),
@@ -576,7 +582,7 @@ class HubTests(unittest.TestCase):
 
 
 class TailscaleListenerTests(unittest.TestCase):
-    def watch(self, *lookups):
+    def watch(self, *lookups, stop_serving_after=()):
         """Run one watcher pass per lookup; return the addresses that answer after each."""
         opened, answering, results = [], [], iter(lookups)
 
@@ -610,6 +616,9 @@ class TailscaleListenerTests(unittest.TestCase):
                     connection.close()
                 answers.append(listener.server_address[0])
             answering.append(answers)
+            if len(answering) in stop_serving_after:
+                opened[0].shutdown()
+                opened[0].thread.join(3)
 
         stop = SimpleNamespace(is_set=lambda: len(answering) == len(lookups), wait=end_pass)
         primary = SimpleNamespace(server_port=61210, hub=hub.Hub(demo_mode=True))
@@ -627,6 +636,10 @@ class TailscaleListenerTests(unittest.TestCase):
     def test_listener_survives_lookup_exception(self):
         ip = "100.64.0.1"
         self.assertEqual(self.watch(ip, RuntimeError("lookup"), ip), [[ip]] * 3)
+
+    def test_listener_replaced_when_it_stops_serving(self):
+        ip = "100.64.0.1"
+        self.assertEqual(self.watch(ip, ip, ip, stop_serving_after=(1,)), [[ip]] * 3)
 
     def test_listener_follows_address_change(self):
         old, new = "100.64.0.1", "100.64.0.2"

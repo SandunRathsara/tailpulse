@@ -52,7 +52,10 @@ def log_exception(source):
     now = time.monotonic()
     if now - _logged.get(source, -math.inf) >= 60:
         _logged[source] = now
-        print(f"tailpulse: {source} failed\n{traceback.format_exc()}", file=sys.stderr, flush=True)
+        try:
+            print(f"tailpulse: {source} failed\n{traceback.format_exc()}", file=sys.stderr, flush=True)
+        except OSError:
+            pass  # A full disk must not end the caller's loop.
 
 
 def command_output(args, timeout):

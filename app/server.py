@@ -133,8 +133,9 @@ def start_listener(ip, primary):
         listener = Server((ip, primary.server_port), Handler, primary.hub)
     except OSError:
         return None  # Tailscale may report the address before it's ready to bind.
+    listener.thread = threading.Thread(target=listener.serve_forever, daemon=True)
     try:
-        threading.Thread(target=listener.serve_forever, daemon=True).start()
+        listener.thread.start()
     except RuntimeError:  # The system can refuse to start a thread.
         listener.server_close()
         raise
@@ -149,7 +150,9 @@ def watch_tailscale_listener(primary, stop):
                 ip = metrics.detect_tailscale_ipv4()
                 # A lookup can fail on a busy machine, so only a new address replaces the listener.
                 if metrics.is_tailscale_ipv4(ip) and not stop.is_set():
-                    if listener is not None and listener.server_address[0] != ip:
+                    if listener is not None and (
+                        listener.server_address[0] != ip or not listener.thread.is_alive()
+                    ):
                         listener.shutdown()
                         listener.server_close()
                         listener = None
