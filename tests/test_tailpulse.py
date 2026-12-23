@@ -254,6 +254,7 @@ class MetricsTests(unittest.TestCase):
             ])
             check_output.assert_called_once_with(
                 command, stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace", timeout=2,
+                **metrics._subprocess_kwargs(),
             )
             self.assertIsNone(metrics.containers())
 

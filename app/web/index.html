@@ -32,6 +32,7 @@
   }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body { margin: 0; background: var(--bg); }
+  html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
   body {
     font: 15px/1.35 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
     color: var(--text);
@@ -115,7 +116,7 @@
   .big small { font-size: 14px; font-weight: 600; color: var(--muted); margin-left: 2px; }
   .muted { color: var(--muted); font-size: 12.5px; }
 
-  .gauges { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .gauges { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
   .gauge { position: relative; padding: 16px 14px 14px; text-align: center; }
   .gauge svg { width: 100%; max-width: 132px; display: block; margin: 0 auto; transform: rotate(135deg); overflow: visible; }
   .gauge .track, .gauge .arc { fill: none; stroke-width: 9; stroke-linecap: round; }
@@ -131,12 +132,12 @@
   .spark { width: 100%; height: 78px; display: block; margin-top: 12px; overflow: visible; }
   .spark path.line { fill: none; stroke-width: 2; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
 
-  .cores { display: grid; grid-template-columns: repeat(var(--n, 8), 1fr); gap: 6px; margin-top: 14px; height: 54px; align-items: end; }
+  .cores { display: grid; grid-template-columns: repeat(var(--n, 8), minmax(0, 1fr)); gap: min(6px, calc(25% / var(--n, 8))); margin-top: 14px; height: 54px; align-items: end; }
   .core { position: relative; height: 100%; border-radius: 6px; background: var(--track); overflow: hidden; }
   .core i { position: absolute; left: 0; right: 0; bottom: 0; border-radius: 6px;
     background: linear-gradient(to top, var(--cpu), var(--cpu2)); transition: height .9s cubic-bezier(.2,.8,.2,1); }
   .core.hot i { background: linear-gradient(to top, var(--tmp), var(--hot)); }
-  .corelbl { display: grid; grid-template-columns: repeat(var(--n, 8), 1fr); gap: 6px; margin-top: 6px; text-align: center; font-size: 10.5px; color: var(--faint); }
+  .corelbl { display: grid; grid-template-columns: repeat(var(--n, 8), minmax(0, 1fr)); gap: min(6px, calc(25% / var(--n, 8))); margin-top: 6px; text-align: center; font-size: 10.5px; color: var(--faint); }
 
   .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 14px; }
   .stat { background: rgba(255,255,255,.03); border-radius: 14px; padding: 9px 10px; }
@@ -149,21 +150,23 @@
   .legend .k::before { content: ""; width: 8px; height: 8px; border-radius: 3px; background: var(--c); }
   .legend .v { font-size: 20px; font-weight: 700; letter-spacing: -.02em; }
 
-  .list { display: grid; gap: 12px; margin-top: 12px; }
+  .list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; margin-top: 12px; }
   .bar { height: 7px; border-radius: 99px; background: var(--track); overflow: hidden; margin-top: 6px; }
   .bar i { display: block; height: 100%; border-radius: 99px; background: linear-gradient(90deg, var(--mem2), var(--mem)); transition: width .9s cubic-bezier(.2,.8,.2,1); }
   .bar.warn i { background: linear-gradient(90deg, var(--tmp), var(--hot)); }
   .bar.cpu i { background: linear-gradient(90deg, var(--cpu), var(--cpu2)); }
   .item .row { font-size: 14px; }
-  .item .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .item .num { color: var(--muted); font-size: 13px; white-space: nowrap; }
+  .item .name { min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .item .name.path { white-space: normal; overflow-wrap: anywhere; }
+  .item .num { flex: none; color: var(--muted); font-size: 13px; white-space: nowrap; }
 
-  .ctr { display: flex; align-items: center; gap: 11px; padding: 2px 0; overflow-wrap: anywhere; }
+  .ctr { display: flex; align-items: center; gap: 11px; padding: 2px 0; }
   .ctr .s { width: 9px; height: 9px; border-radius: 50%; background: var(--faint); flex: none; }
   .ctr.running .s { background: #4ade80; box-shadow: 0 0 10px rgba(74,222,128,.55); }
   .ctr.exited .s, .ctr.dead .s { background: var(--hot); }
+  .ctr .t { flex: 1; min-width: 0; overflow-wrap: anywhere; }
   .ctr .n { font-weight: 600; }
-  .ctr .d { color: var(--muted); font-size: 12.5px; margin-left: auto; text-align: right; }
+  .ctr .d { color: var(--muted); font-size: 12.5px; flex: none; max-width: 50%; text-align: right; overflow-wrap: anywhere; }
 
   footer { text-align: center; color: var(--faint); font-size: 12px; margin-top: 4px; overflow-wrap: anywhere; }
   footer a { color: var(--muted); text-decoration: none; }
@@ -382,7 +385,8 @@ function renderMetrics(s) {
     coresBuilt = cores.length;
     $('cores').style.setProperty('--n', coresBuilt); $('corelbl').style.setProperty('--n', coresBuilt);
     $('cores').innerHTML = cores.map(() => '<div class="core"><i></i></div>').join('');
-    $('corelbl').innerHTML = cores.map((_, i) => `<span>${i}</span>`).join('');
+    const labelStep = Math.ceil(cores.length / 16);
+    $('corelbl').innerHTML = cores.map((_, i) => `<span>${i % labelStep ? '' : i}</span>`).join('');
   }
   [...$('cores').children].forEach((c, i) => {
     c.firstChild.style.height = cores[i] + '%';
@@ -400,12 +404,12 @@ function renderMetrics(s) {
     <div class="bar cpu"><i style="width:${Math.max(2, (p.cpu ?? 0) / pmax * 100)}%"></i></div></div>`).join('') : '<div class="empty">No processes</div>';
 
   $('disks').innerHTML = s.disks?.length ? s.disks.map(d => `
-    <div class="item"><div class="row"><span class="name">${esc(d.mount)}</span><span class="num">${fmtB(d.used ?? 0, 0)} / ${fmtB(d.total ?? 0, 0)}</span></div>
+    <div class="item"><div class="row"><span class="name path">${esc(d.mount)}</span><span class="num">${fmtB(d.used ?? 0, 0)} / ${fmtB(d.total ?? 0, 0)}</span></div>
     <div class="bar ${d.percent >= 85 ? 'warn' : ''}"><i style="width:${Number(d.percent ?? 0)}%"></i></div></div>`).join('') : '<div class="empty">No storage mounts</div>';
 
   $('ctr-card').hidden = !s.containers;
   if (s.containers) $('ctrs').innerHTML = s.containers.length ? s.containers.map(c => `
-    <div class="ctr ${esc(c.state)}"><span class="s"></span><div><div class="n">${esc(c.name)}</div><div class="muted">${esc(c.image)}</div></div>
+    <div class="ctr ${esc(c.state)}"><span class="s"></span><div class="t"><div class="n">${esc(c.name)}</div><div class="muted" title="${esc(c.image)}">${esc(String(c.image).split('@sha256:')[0])}</div></div>
     <div class="d">${esc(c.status)}</div></div>`).join('') : '<div class="empty">No containers</div>';
 
   $('foot').innerHTML = `<a href="https://github.com/SandunRathsara/tailpulse" target="_blank" rel="noopener">tailpulse ${esc(s.version || '')}</a>${s.kernel ? ` · ${esc(s.kernel)}` : ''} · updated ${esc(new Date((s.t || Date.now() / 1000) * 1000).toLocaleTimeString())}`;

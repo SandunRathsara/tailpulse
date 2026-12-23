@@ -19,7 +19,7 @@ import time
 import uuid
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 INTERVAL = 2.0
 HISTORY_LEN = 150
 TAILSCALE_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
