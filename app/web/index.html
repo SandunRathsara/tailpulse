@@ -108,8 +108,46 @@
   .device-card .spark { height: 28px; margin-top: 8px; }
   .device-card .empty { margin-top: 8px; }
   .peer-helper p { margin: 8px 0 10px; }
+
+  .update-banner {
+    border-color: rgba(122,162,255,.35);
+    background: linear-gradient(135deg, rgba(122,162,255,.14), rgba(180,140,255,.08) 55%, rgba(255,255,255,.03));
+  }
+  .update-banner.error {
+    border-color: rgba(255,95,109,.42);
+    background: linear-gradient(135deg, rgba(255,95,109,.16), rgba(255,95,109,.05));
+  }
+  .update-banner.done {
+    border-color: rgba(74,222,128,.38);
+    background: linear-gradient(135deg, rgba(74,222,128,.16), rgba(74,222,128,.05));
+  }
+  .update-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+  .update-copy { flex: 1 1 180px; min-width: 0; }
+  .update-title { font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
+  .update-title a { color: var(--cpu); text-decoration: none; }
+  .update-title a:hover { text-decoration: underline; }
+  .update-msg { margin-top: 3px; color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
+  .update-msg code, .update-note code { font-size: 12px; color: var(--text); background: rgba(255,255,255,.07); padding: 1px 4px; border-radius: 5px; }
+  .update-note { margin-top: 4px; color: var(--faint); font-size: 12px; overflow-wrap: anywhere; }
+  .update-banner.error .update-msg, .update-banner.error .update-note, .update-msg.error { color: #ffb3ba; }
+  .update-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .update-actions .control { min-height: 44px; }
+  .control.primary { background: rgba(122,162,255,.22); border-color: var(--cpu); font-weight: 600; color: var(--text); }
+  .control.primary:hover { background: rgba(122,162,255,.3); }
+  .control:disabled, .control[disabled] { opacity: .55; cursor: default; }
+  .pill.update-pill {
+    color: #cdd8ff;
+    border-color: rgba(122,162,255,.42);
+    background: linear-gradient(135deg, rgba(122,162,255,.22), rgba(180,140,255,.18));
+  }
+  .pill.updating-pill {
+    color: var(--tmp);
+    border-color: rgba(255,179,92,.4);
+    background: rgba(255,179,92,.12);
+  }
   @media (prefers-reduced-motion: reduce) {
     .dot, #rescan[aria-busy="true"] span { animation: none; }
+    .update-banner, .control { transition: none; }
   }
   .row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
   .big { font-size: 26px; font-weight: 700; letter-spacing: -.02em; }
@@ -204,6 +242,7 @@
         <button class="control" id="rescan" type="button" aria-label="Rescan tailnet"><span aria-hidden="true">↻</span></button>
       </div>
     </header>
+    <section class="card update-banner" id="fleet-update" hidden aria-live="polite"></section>
     <div class="device-list" id="device-list"></div>
     <section class="card peer-helper" id="peer-helper" hidden>
       <h2>Add a device</h2>
@@ -225,6 +264,7 @@
       <div class="status-badge offline" id="live"><span class="dot"></span><span>Offline</span></div>
     </header>
 
+    <section class="card update-banner" id="device-update" hidden aria-live="polite"></section>
     <section class="card muted" id="no-snapshot" hidden>No snapshot yet</section>
     <div class="view" id="metrics" hidden>
       <section class="gauges" id="gauges"></section>
@@ -289,6 +329,9 @@ const snapshots = new Map();
 let hub, devices = [], fleetOnline = false;
 let activeId = null, activeDevice, hist = [], viewSeq = 0;
 let polling, pollTimer, fleetRequest, fleetRequestedAt, snapshotPending;
+let hubRestarting = null, updateNotice = null, updateNoticeTimer;
+let updateBusy = false, updateCheckBusy = false;
+let hubWatchTimer = null, hubWatchSeq = 0;
 
 const fmtB = (b, d = 1) => {
   const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0;
@@ -301,6 +344,8 @@ const fmtDur = s => {
   return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`;
 };
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const safeReleaseUrl = url => typeof url === 'string' && url.startsWith('https://github.com/') ? url : '';
+const ACTIVE_UPDATE_STATES = ['downloading', 'verifying', 'installing', 'restarting'];
 
 const plugIcon = plugged => typeof plugged !== 'boolean' ? ''
   : `<svg class="plug${plugged ? '' : ' off'}" viewBox="0 0 24 24" role="img" aria-label="${plugged ? 'Plugged in' : 'Unplugged'}"><path d="M12 22v-5M9 8V2M15 8V2M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z${plugged ? '' : 'M3 3l18 18'}"/></svg>`;
@@ -460,11 +505,20 @@ function deviceCard(d) {
   const battery = s?.battery, disk = s?.disks?.[0]?.percent;
   const samples = (d.spark ?? []).slice(-WINDOW).map(p => p.cpu);
   const [line, area] = paths(samples, 100, 300, 28, samples.length);
+  const updateState = d.update_state?.state;
+  const updatePill = updateState === 'updating'
+    ? '<span class="pill updating-pill">Updating…</span>'
+    : updateState === 'unsupported'
+      ? '<span class="pill">CLI update</span>'
+      : d.update_available
+        ? `<span class="pill update-pill">${hub?.update?.latest_version ? `v${esc(String(hub.update.latest_version).replace(/^v/i, ''))} available` : 'Update'}</span>`
+        : '';
   return `<a class="card device-card ${status}" href="${esc(deviceHref(d.id))}">
     <div class="device-head">
       <span class="dot" role="img" aria-label="${statusLabels[status]}"></span><strong>${esc(d.name)}</strong>
       ${d.is_local ? '<span class="pill">This device</span>' : ''}
       ${os ? `<span class="pill">${os}</span>` : ''}
+      ${updatePill}
     </div>
     <div class="meta">${esc(deviceMeta(d, s))}</div>
     <div class="stats">
@@ -489,6 +543,521 @@ function updateLinks(container, markup) {
   if (focused) [...container.children].find(link => link.hash === focused)?.focus({ preventScroll: true });
 }
 
+function setHTML(container, markup) {
+  if (container.renderedMarkup === markup) return;
+  container.innerHTML = markup;
+  container.renderedMarkup = markup;
+}
+
+const versionText = v => `v${esc(String(v).replace(/^v/i, ''))}`;
+
+function releaseLinkHtml(u, ver) {
+  if (!ver) return '';
+  const label = versionText(ver);
+  const url = safeReleaseUrl(u?.release_url);
+  return url ? `<a href="${esc(url)}" target="_blank" rel="noopener">${label}</a>` : label;
+}
+
+function hubProgressMessage(u) {
+  const ver = u?.target_version || u?.latest_version;
+  switch (u?.state) {
+    case 'downloading': return `Downloading ${ver ? versionText(ver) : 'update'}…`;
+    case 'verifying': return 'Verifying SHA256 checksum…';
+    case 'installing': return 'Installing update…';
+    case 'restarting': return 'Restarting tailpulse… waiting to reconnect';
+    default: return '';
+  }
+}
+
+function showUpdateNotice(tone, title, text, ms = 6000, scope = 'all') {
+  updateNotice = { tone, title, text, scope };
+  clearTimeout(updateNoticeTimer);
+  if (ms > 0) {
+    updateNoticeTimer = setTimeout(() => {
+      updateNotice = null;
+      renderUpdateBanners();
+    }, ms);
+  }
+  renderUpdateBanners();
+}
+
+function applyHubStatus(data) {
+  if (!hub || !data || typeof data !== 'object') return;
+  const { status: _httpStatus, ...rest } = data;
+  hub.update = { ...(hub.update || {}), ...rest };
+}
+
+async function postUpdate(url) {
+  try {
+    const r = await fetch(url, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'X-Tailpulse-Action': 'update', 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    let data = {};
+    try { data = await r.json(); } catch {}
+    if (!data || typeof data !== 'object') data = {};
+    return { ok: r.ok, status: r.status, data };
+  } catch {
+    return { ok: false, status: 0, data: { error: 'Could not reach tailpulse' } };
+  }
+}
+
+function renderUpdateView() {
+  renderUpdateBanners();
+  if (activeId === null) renderFleet();
+  else {
+    renderSwitcher();
+    renderDevice();
+  }
+}
+
+async function checkForUpdate() {
+  if (updateCheckBusy || updateBusy) return;
+  updateCheckBusy = true;
+  renderUpdateBanners();
+  let res;
+  try {
+    const r = await fetch('api/update?refresh=1', { cache: 'no-store' });
+    let data = {};
+    try { data = await r.json(); } catch {}
+    if (!data || typeof data !== 'object') data = {};
+    res = { ok: r.ok, status: r.status, data };
+  } catch {
+    res = { ok: false, status: 0, data: { error: 'Could not reach tailpulse' } };
+  }
+  updateCheckBusy = false;
+  const data = res.data || {};
+  if (!res.ok) {
+    showUpdateNotice('error', 'Update check failed', data.error || `Check failed (HTTP ${res.status})`, 8000, 'hub');
+  } else {
+    applyHubStatus(data);
+    if (data.error) showUpdateNotice('error', 'Update check failed', data.error, 8000, 'hub');
+    else if (data.update_available) showUpdateNotice(
+      'info', 'Update available',
+      data.latest_version ? `v${String(data.latest_version).replace(/^v/i, '')} is available` : 'A new version is available',
+      4000, 'hub',
+    );
+    else showUpdateNotice(
+      'done', 'Tailpulse is up to date',
+      data.current_version ? `Running v${String(data.current_version).replace(/^v/i, '')}` : '',
+      4000, 'hub',
+    );
+  }
+  renderUpdateView();
+  loadFleet();
+}
+
+async function triggerHubUpdate(url = 'api/update') {
+  if (updateBusy) return;
+  updateBusy = true;
+  renderUpdateBanners();
+  const res = await postUpdate(url);
+  updateBusy = false;
+  const data = res.data || {};
+  const started = res.status === 202 || ACTIVE_UPDATE_STATES.includes(data.state);
+  if (started) {
+    applyHubStatus(data);
+    startHubWatch(
+      data.target_version || data.latest_version || hub?.update?.latest_version,
+      data.current_version || hub?.update?.current_version || hub?.version,
+    );
+  } else if (res.ok && (data.state === 'up_to_date' || (data.update_available === false && !data.error))) {
+    applyHubStatus(data);
+    showUpdateNotice(
+      'done', 'Tailpulse is up to date',
+      data.current_version ? `Running v${String(data.current_version).replace(/^v/i, '')}` : '',
+      5000, 'hub',
+    );
+  } else {
+    applyHubStatus(data);
+    const msg = data.error || (res.status ? `Update failed (HTTP ${res.status})` : 'Could not reach tailpulse');
+    showUpdateNotice('error', 'Update failed', msg, 10000, 'hub');
+  }
+  renderUpdateView();
+  loadFleet();
+}
+
+async function triggerFleetUpdate() {
+  if (updateBusy) return;
+  updateBusy = true;
+  renderUpdateBanners();
+  const res = await postUpdate('api/update/all');
+  updateBusy = false;
+  const data = res.data || {};
+  const hubRes = data.hub && typeof data.hub === 'object' ? data.hub : {};
+  const peers = Array.isArray(data.peers) ? data.peers : [];
+  const problems = peers.filter(p => p && typeof p === 'object' && (
+    ['unsupported', 'disabled', 'error'].includes(p.state) || (typeof p.status === 'number' && p.status >= 400)
+  ));
+  const hubStarted = hubRes.status === 202 || ACTIVE_UPDATE_STATES.includes(hubRes.state);
+  const hubFailed = !hubStarted && (
+    hubRes.status === 403 || hubRes.status === 409 || hubRes.state === 'error' ||
+    (hubRes.error && typeof hubRes.status === 'number' && hubRes.status >= 400)
+  );
+  if (Object.keys(hubRes).length) applyHubStatus(hubRes);
+  if (problems.length) {
+    const summary = problems.map(p => {
+      const name = devices.find(x => x.id === p.id)?.name || p.id || 'Peer';
+      return `${name}: ${p.error || p.state || `HTTP ${p.status}`}`;
+    }).join(' · ');
+    showUpdateNotice('error', 'Some devices could not be updated', summary, 12000, 'all');
+  } else if (hubFailed) {
+    showUpdateNotice('error', 'Hub update failed', hubRes.error || `Update failed (HTTP ${res.status})`, 10000, 'hub');
+  } else if (res.status === 403 && !hubStarted) {
+    showUpdateNotice('error', 'Update unavailable', data.error || 'Web updates are disabled', 10000, 'hub');
+  } else if (hubStarted) {
+    if (updateNotice?.scope === 'all') { updateNotice = null; clearTimeout(updateNoticeTimer); }
+  } else if (peers.some(p => p?.state === 'updating')) {
+    const names = peers.filter(p => p?.state === 'updating').map(p => devices.find(x => x.id === p.id)?.name || p.id);
+    showUpdateNotice('info', 'Updating peers', names.join(', '), 6000, 'all');
+  } else if (res.ok) {
+    showUpdateNotice('done', 'Everything is up to date', '', 5000, 'all');
+  } else if (data.error) {
+    showUpdateNotice('error', 'Update failed', data.error, 10000, 'all');
+  }
+  if (hubStarted) {
+    startHubWatch(
+      hubRes.target_version || hubRes.latest_version || hub?.update?.latest_version,
+      hubRes.current_version || hub?.update?.current_version || hub?.version,
+    );
+  }
+  renderUpdateView();
+  loadFleet();
+}
+
+async function triggerPeerUpdate(id) {
+  if (updateBusy || !id) return;
+  updateBusy = true;
+  renderUpdateBanners();
+  const res = await postUpdate(`api/devices/${encodeURIComponent(id)}/update`);
+  updateBusy = false;
+  const data = res.data || {};
+  const name = devices.find(x => x.id === id)?.name || id;
+  if (res.status === 202 || data.state === 'updating') {
+    showUpdateNotice('info', 'Updating peer', `${name} is updating…`, 4000, 'peer');
+  } else if (res.status === 422 || data.state === 'unsupported') {
+    showUpdateNotice('error', 'Update unavailable', `${name}: ${data.error || 'Peer runs an older version without remote self-update.'}`, 12000, 'peer');
+  } else if (res.status === 403 || data.state === 'disabled') {
+    showUpdateNotice('error', 'Update disabled', `${name}: ${data.error || 'Web updates are disabled on peer'}`, 10000, 'peer');
+  } else if (res.ok && data.state === 'up_to_date') {
+    showUpdateNotice('done', 'Peer is up to date', `${name} is already up to date.`, 5000, 'peer');
+  } else {
+    const msg = data.error || (res.status ? `Update failed (HTTP ${res.status})` : 'Update failed');
+    showUpdateNotice('error', 'Update failed', `${name}: ${msg}`, 10000, 'peer');
+  }
+  renderUpdateView();
+  loadFleet();
+}
+
+function stopHubWatch() {
+  clearTimeout(hubWatchTimer);
+  hubWatchTimer = null;
+  hubWatchSeq++;
+}
+
+function startHubWatch(target, prevVersion) {
+  clearTimeout(hubWatchTimer);
+  const seq = ++hubWatchSeq;
+  hubRestarting = {
+    target: typeof target === 'string' ? target : '',
+    prevVersion: typeof prevVersion === 'string' ? prevVersion : '',
+    startedAt: Date.now(),
+    offline: false,
+  };
+  const tick = async () => {
+    if (!hubRestarting || seq !== hubWatchSeq) return;
+    let nowOk = false;
+    try {
+      const r = await fetch('api/now', { cache: 'no-store' });
+      if (r.ok) {
+        const nowData = await r.json();
+        nowOk = true;
+        const ver = typeof nowData?.version === 'string' ? nowData.version : '';
+        if (ver && ((hubRestarting.target && ver === hubRestarting.target) || (hubRestarting.prevVersion && ver !== hubRestarting.prevVersion))) {
+          finishHubUpdate(ver);
+          return;
+        }
+      }
+    } catch {}
+    if (!hubRestarting || seq !== hubWatchSeq) return;
+    try {
+      const r = await fetch('api/update', { cache: 'no-store' });
+      if (r.ok) {
+        const st = await r.json();
+        hubRestarting.offline = false;
+        applyHubStatus(st);
+        if (st?.state === 'error') {
+          hubRestarting = null;
+          stopHubWatch();
+          showUpdateNotice('error', 'Update failed', st.error || 'Update failed', 12000, 'hub');
+          renderUpdateView();
+          loadFleet();
+          return;
+        }
+      }
+    } catch {
+      if (!nowOk) hubRestarting.offline = true;
+    }
+    if (!hubRestarting || seq !== hubWatchSeq) return;
+    if (Date.now() - hubRestarting.startedAt > 180000) {
+      hubRestarting = null;
+      stopHubWatch();
+      showUpdateNotice('error', 'Still waiting for tailpulse', 'The service did not reconnect. Check the device and reload.', 12000, 'hub');
+      renderUpdateView();
+      loadFleet();
+      return;
+    }
+    renderUpdateBanners();
+    hubWatchTimer = setTimeout(tick, 1500);
+  };
+  hubWatchTimer = setTimeout(tick, 1500);
+}
+
+function finishHubUpdate(version) {
+  const prev = hubRestarting?.prevVersion || '';
+  const target = hubRestarting?.target || '';
+  hubRestarting = null;
+  stopHubWatch();
+  if (hub) {
+    hub.update = {
+      ...(hub.update || {}),
+      current_version: version, state: 'idle', update_available: false, error: null,
+    };
+  }
+  const ver = version || target;
+  showUpdateNotice(
+    'done',
+    ver ? `Updated to v${String(ver).replace(/^v/i, '')}` : 'Update complete',
+    'Tailpulse restarted.',
+    5000, 'hub',
+  );
+  renderUpdateView();
+  loadFleet();
+  if (activeId !== null) {
+    loadSnapshot();
+    loadHistory();
+  }
+  if (ver && prev && ver !== prev) {
+    setTimeout(() => location.reload(), 3500);
+  }
+}
+
+function hubBannerCore(u, fleetPeerCount = 0) {
+  const latest = u.latest_version || u.target_version || '';
+  const verLink = releaseLinkHtml(u, latest);
+  const activeNow = !!(hubRestarting || ACTIVE_UPDATE_STATES.includes(u.state));
+  if (activeNow) {
+    const progress = hubRestarting && ACTIVE_UPDATE_STATES.includes(u.state) && u.state !== 'restarting' && !hubRestarting.offline && fleetOnline;
+    return {
+      activeNow: true, tone: '',
+      title: latest ? `Updating tailpulse to ${verLink}` : 'Updating tailpulse',
+      msg: hubRestarting ? (progress ? hubProgressMessage(u) : 'Restarting tailpulse… waiting to reconnect') : (hubProgressMessage(u) || 'Updating tailpulse…'),
+    };
+  }
+  if (u.state === 'error') {
+    return { activeNow: false, tone: 'error', title: 'Update failed', msg: esc(u.error || 'The update could not be completed.') };
+  }
+  if (u.update_available) {
+    const msg = fleetPeerCount
+      ? `Hub + ${fleetPeerCount} peer${fleetPeerCount === 1 ? '' : 's'} can be updated`
+      : (u.current_version && latest ? `Running ${versionText(u.current_version)}` : 'A new version is available');
+    return { activeNow: false, tone: '', title: latest ? `New version ${verLink} available` : 'Update available', msg };
+  }
+  return null;
+}
+
+function hubCliNote(u) {
+  const reason = u.self_update_reason || (!u.web_update_enabled ? 'Web updates are disabled' : 'Self-update is unavailable');
+  return `<div class="update-note">${esc(reason)} · Update via CLI: <code>tailpulse update</code></div>`;
+}
+
+function renderBanner(el, tone, activeNow, title, bodyHtml, actions) {
+  const cls = ['card', 'update-banner'];
+  if (!activeNow && tone === 'error') cls.push('error');
+  else if (!activeNow && tone === 'done') cls.push('done');
+  el.className = cls.join(' ');
+  el.hidden = false;
+  setHTML(el, `<div class="update-row">
+    <div class="update-copy"><div class="update-title">${title}</div>${bodyHtml}</div>
+    ${actions.length ? `<div class="update-actions">${actions.join('')}</div>` : ''}
+  </div>`);
+}
+
+function renderFleetUpdate() {
+  const el = $('fleet-update');
+  if (!el) return;
+  const u = hub?.update || {};
+  const devicesWithState = devices.filter(d => d.update_state);
+  const outdatedPeers = devices.filter(d => !d.is_local && d.update_available && d.status !== 'offline');
+  const offlineOutdated = devices.filter(d => !d.is_local && d.update_available && d.status === 'offline');
+  const problemPeers = devices.filter(d => !d.is_local && d.update_state && ['unsupported', 'disabled', 'error'].includes(d.update_state.state));
+  const core = hubBannerCore(u, outdatedPeers.length);
+  const visible = !!(core || updateNotice || outdatedPeers.length || offlineOutdated.length || devicesWithState.length);
+  if (!visible) { el.hidden = true; return; }
+
+  const activeNow = !!core?.activeNow;
+  const primaryNotice = !core && !outdatedPeers.length && !offlineOutdated.length && !devicesWithState.length ? updateNotice : null;
+  let title = core?.title || '', msg = core?.msg || '', tone = core?.tone || '';
+  if (!core) {
+    if (outdatedPeers.length) {
+      title = 'Update available';
+      msg = outdatedPeers.length === 1 ? `${esc(outdatedPeers[0].name)} can be updated` : `${outdatedPeers.length} peers can be updated`;
+    } else if (offlineOutdated.length) {
+      title = 'Update available';
+      msg = offlineOutdated.length === 1 ? `${esc(offlineOutdated[0].name)} is offline and needs an update` : `${offlineOutdated.length} offline peers need an update`;
+    } else if (devicesWithState.length) {
+      const updating = devicesWithState.filter(d => d.update_state.state === 'updating').length;
+      title = 'Peer updates';
+      msg = updating ? `${updating} peer${updating === 1 ? '' : 's'} updating…` : 'Some peers need attention';
+      if (!updating && problemPeers.length) tone = 'error';
+    } else if (primaryNotice) {
+      title = esc(primaryNotice.title || 'Update');
+      msg = esc(primaryNotice.text || '');
+      tone = primaryNotice.tone || '';
+    }
+  }
+
+  const extra = [];
+  if (msg) extra.push(`<div class="update-msg">${msg}</div>`);
+  if (updateNotice && !primaryNotice) {
+    const noticeText = [updateNotice.title, updateNotice.text].filter(Boolean).join(': ');
+    if (noticeText) extra.push(`<div class="update-msg${updateNotice.tone === 'error' ? ' error' : ''}">${esc(noticeText)}</div>`);
+  }
+  const webOk = !!u.web_update_enabled, hubCan = webOk && !!u.can_self_update;
+  if (u.update_available && !hubCan) extra.push(hubCliNote(u));
+  if (problemPeers.length) {
+    extra.push(`<div class="update-note">${problemPeers.map(d => `${esc(d.name || d.id)}: ${esc(d.update_state?.error || d.update_state?.state)}`).join(' · ')}</div>`);
+  }
+
+  const actions = [], busyAttr = updateBusy ? ' disabled' : '';
+  if (activeNow) {
+    actions.push('<button class="control primary" type="button" disabled>Updating…</button>');
+  } else {
+    if (u.state === 'error' && hubCan) {
+      actions.push(`<button class="control primary" type="button" data-action="hub-update"${busyAttr}>Retry</button>`);
+    } else if (webOk) {
+      const hubUpdate = !!u.update_available && hubCan;
+      if ((hubUpdate && outdatedPeers.length > 0) || outdatedPeers.length > 1) {
+        actions.push(`<button class="control primary" type="button" data-action="update-all"${busyAttr}>Update all</button>`);
+      } else if (hubUpdate) {
+        actions.push(`<button class="control primary" type="button" data-action="hub-update"${busyAttr}>Update now</button>`);
+      } else if (outdatedPeers.length === 1) {
+        actions.push(`<button class="control primary" type="button" data-action="peer-update" data-id="${esc(outdatedPeers[0].id)}"${busyAttr}>Update ${esc(outdatedPeers[0].name)}</button>`);
+      }
+    }
+    if (u.check_enabled !== false) {
+      actions.push(`<button class="control" type="button" data-action="check"${updateCheckBusy || updateBusy ? ' disabled' : ''}>${updateCheckBusy ? 'Checking…' : 'Check'}</button>`);
+    }
+  }
+  renderBanner(el, tone, activeNow, title, extra.join(''), actions);
+}
+
+function renderDeviceUpdate() {
+  const el = $('device-update');
+  if (!el || activeId === null) { if (el) el.hidden = true; return; }
+  const listed = devices.find(x => x.id === activeId);
+  const d = { ...listed, ...activeDevice };
+  const isLocal = activeId === 'local' || !!d.is_local || !!listed?.is_local;
+  const u = hub?.update || {};
+  const latest = u.latest_version || u.target_version || '';
+  const busyAttr = updateBusy ? ' disabled' : '';
+  const actions = [], extra = [];
+  let title = '', msg = '', tone = '', activeNow = false;
+
+  if (isLocal) {
+    const core = hubBannerCore(u, 0);
+    const localNotice = updateNotice && updateNotice.scope !== 'peer' ? updateNotice : null;
+    if (!core && !localNotice) { el.hidden = true; return; }
+    if (core) {
+      ({ title, msg, tone, activeNow } = core);
+      if (activeNow) actions.push('<button class="control primary" type="button" disabled>Updating…</button>');
+      else if (u.state === 'error' && u.web_update_enabled && u.can_self_update) {
+        actions.push(`<button class="control primary" type="button" data-action="hub-update"${busyAttr}>Retry</button>`);
+      } else if (u.update_available) {
+        if (u.web_update_enabled && u.can_self_update) {
+          actions.push(`<button class="control primary" type="button" data-action="hub-update"${busyAttr}>Update to ${latest ? versionText(latest) : 'latest'}</button>`);
+        } else {
+          extra.push(hubCliNote(u));
+        }
+      }
+      if (localNotice) {
+        const t = [localNotice.title, localNotice.text].filter(Boolean).join(': ');
+        if (t) extra.push(`<div class="update-msg${localNotice.tone === 'error' ? ' error' : ''}">${esc(t)}</div>`);
+      }
+    } else {
+      title = esc(localNotice.title || 'Update');
+      msg = esc(localNotice.text || '');
+      tone = localNotice.tone || '';
+    }
+  } else {
+    const state = d.update_state?.state || '';
+    const peerNotice = updateNotice && updateNotice.scope === 'peer' ? updateNotice : null;
+    if (!d.update_available && !d.update_state && !peerNotice) { el.hidden = true; return; }
+    const current = d.version || d.now?.version || '';
+    const peerLatest = d.update_state?.target_version || latest;
+    const verLine = current || peerLatest
+      ? `${current ? versionText(current) : 'Unknown version'}${peerLatest && peerLatest !== current ? ` → ${versionText(peerLatest)}` : ''}`
+      : '';
+    const offline = deviceStatus(d) === 'offline', name = d.name || activeId;
+    if (state === 'updating') {
+      title = 'Updating peer';
+      msg = peerLatest ? `Updating ${esc(name)} to ${versionText(peerLatest)}…` : `Updating ${esc(name)}…`;
+      actions.push('<button class="control primary" type="button" disabled>Updating…</button>');
+    } else if (state === 'unsupported') {
+      title = 'CLI update required';
+      msg = `${esc(name)} runs an older version without remote self-update. Run <code>tailpulse update</code> (Linux/macOS) or <code>install.ps1</code> (Windows) on it once.`;
+      if (verLine) extra.push(`<div class="update-note">${verLine}</div>`);
+    } else if (state === 'disabled') {
+      title = 'Web update unavailable';
+      msg = esc(d.update_state?.error || 'Web updates are disabled on this peer.');
+      tone = 'error';
+      if (verLine) extra.push(`<div class="update-note">${verLine}</div>`);
+    } else if (state === 'error') {
+      title = 'Update failed';
+      msg = esc(d.update_state?.error || 'The update could not be started.');
+      tone = 'error';
+      if (u.web_update_enabled) {
+        actions.push(`<button class="control primary" type="button" data-action="peer-update" data-id="${esc(activeId)}"${offline || updateBusy ? ' disabled' : ''}>Retry</button>`);
+      }
+    } else if (d.update_available) {
+      title = 'Update available';
+      msg = verLine || 'A newer version is available.';
+      if (!u.web_update_enabled) {
+        extra.push(hubCliNote(u));
+      } else {
+        if (offline) extra.push('<div class="update-note">Device is offline</div>');
+        actions.push(`<button class="control primary" type="button" data-action="peer-update" data-id="${esc(activeId)}"${offline || updateBusy ? ' disabled' : ''}>Update peer</button>`);
+      }
+    } else if (peerNotice) {
+      title = esc(peerNotice.title || 'Update');
+      msg = esc(peerNotice.text || '');
+      tone = peerNotice.tone || '';
+    }
+    if (peerNotice && (state || d.update_available)) {
+      const t = [peerNotice.title, peerNotice.text].filter(Boolean).join(': ');
+      if (t) extra.push(`<div class="update-msg${peerNotice.tone === 'error' ? ' error' : ''}">${esc(t)}</div>`);
+    }
+  }
+  renderBanner(el, tone, activeNow, title, `${msg ? `<div class="update-msg">${msg}</div>` : ''}${extra.join('')}`, actions);
+}
+
+function renderUpdateBanners() {
+  renderFleetUpdate();
+  renderDeviceUpdate();
+}
+
+function onUpdateClick(e) {
+  const target = e.target instanceof Element ? e.target.closest('button[data-action]') : null;
+  if (!target || target.disabled) return;
+  const action = target.dataset.action;
+  if (action === 'check') checkForUpdate();
+  else if (action === 'hub-update') triggerHubUpdate('api/update');
+  else if (action === 'update-all') triggerFleetUpdate();
+  else if (action === 'peer-update') triggerPeerUpdate(target.dataset.id);
+}
+
 function renderFleetStatus() {
   const scanning = !!fleetRequest?.refresh || (fleetOnline && hub?.discovering);
   setStatus('fleet-status', scanning ? 'scanning' : fleetOnline ? 'live' : 'offline');
@@ -500,6 +1069,7 @@ function renderFleet() {
     ? `${devices.filter(d => d.status === 'live').length} of ${devices.length} online`
     : fleetOnline ? '0 of 0 online' : 'Waiting for fleet data';
   renderFleetStatus();
+  renderFleetUpdate();
   updateLinks($('device-list'), devices.map(deviceCard).join(''));
   $('peer-helper').hidden = !(hub?.hub_enabled && devices.length <= 1);
 }
@@ -531,6 +1101,7 @@ function renderDevice() {
   $('host').textContent = name;
   $('meta').textContent = deviceStatus(d) === 'live' ? deviceMeta(d, s) : lastSeen(d.last_seen);
   setStatus('live', deviceStatus(d));
+  renderDeviceUpdate();
   $('metrics').hidden = !s;
   $('no-snapshot').hidden = !!s;
   if (s) {
@@ -563,6 +1134,9 @@ async function loadFleet(refresh = false) {
     devices = data.devices;
     devices.forEach(d => rememberSnapshot(d.id, d.now));
     fleetOnline = true;
+    if (hub?.update?.state === 'restarting' && !hubRestarting) {
+      startHubWatch(hub.update.target_version || hub.update.latest_version, hub.update.current_version);
+    }
   } catch {
     if (isCurrent()) fleetOnline = false;
   } finally {
@@ -664,6 +1238,8 @@ function route() {
 
 $('rescan').addEventListener('click', () => loadFleet(true));
 $('scan-tailnet').addEventListener('click', () => loadFleet(true));
+$('fleet-update').addEventListener('click', onUpdateClick);
+$('device-update').addEventListener('click', onUpdateClick);
 window.addEventListener('scroll', syncNav, { passive: true });
 window.addEventListener('hashchange', route);
 document.addEventListener('visibilitychange', () => {

@@ -12,9 +12,10 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 if __package__:
-    from . import metrics
+    from . import metrics, updater
 else:
     import metrics
+    import updater
 
 MAX_RESPONSE_BYTES = 512 * 1024
 DISCOVERY_INTERVAL = 30
@@ -109,6 +110,33 @@ def fetch_json(url, endpoint, timeout):
     return None
 
 
+def post_json(url, endpoint, payload=None, timeout=5, headers=None):
+    parts = parsed_peer_url(url)
+    if parts is None:
+        return None, None
+    cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+    connection = cls(parts.hostname, parts.port, timeout=timeout)
+    request_headers = {"Content-Type": "application/json"}
+    if headers:
+        request_headers.update(headers)
+    body = json.dumps(payload if payload is not None else {}).encode()
+    try:
+        connection.request("POST", parts.path.rstrip("/") + endpoint, body=body, headers=request_headers)
+        response = connection.getresponse()
+        raw = response.read(MAX_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_RESPONSE_BYTES:
+            return response.status, {}
+        try:
+            data = json.loads(raw, parse_constant=reject_json_constant)
+        except (ValueError, RecursionError):
+            data = {}
+        return response.status, data
+    except (OSError, http.client.HTTPException, ValueError, RecursionError):
+        return None, None
+    finally:
+        connection.close()
+
+
 def numeric(value):
     return type(value) in (int, float) and abs(value) <= 1e308 and math.isfinite(value)
 
@@ -174,6 +202,8 @@ class Device:
         self.tailscale_ip = None
         self.dns_name = None
         self.now = None
+        self.update_state = None
+        self._update_started_at = None
         self.history = deque(maxlen=metrics.HISTORY_LEN)
         self.status = "live"
         self.last_seen = None
@@ -183,6 +213,15 @@ class Device:
         self.needs_history = source != "local"
 
     def update(self, snapshot, seen):
+        if self.update_state is not None:
+            new_ver = snapshot.get("version")
+            from_ver = self.update_state.get("from_version")
+            target_ver = self.update_state.get("target_version")
+            if (target_ver and new_ver == target_ver) or (
+                from_ver and new_ver and new_ver != from_ver
+            ):
+                self.update_state = None
+                self._update_started_at = None
         self.now = snapshot
         self.name = self.alias or name_value(snapshot.get("host")) or self.name
         self.last_seen = seen
@@ -221,14 +260,17 @@ class Device:
         if len(points) > 60:
             points = [points[round(i * (len(points) - 1) / 59)] for i in range(60)]
         os_name = (self.now or {}).get("os")
+        version = (self.now or {}).get("version") or (metrics.VERSION if self.id == "local" else None)
         return {
             **self.metadata(), "os": os_name if isinstance(os_name, str) else None, "now": self.now,
+            "version": version,
+            "update_state": dict(self.update_state) if self.update_state else None,
             "spark": [{"t": point["t"], "cpu": point["cpu"]} for point in points],
         }
 
 
 class Hub:
-    def __init__(self, hub_enabled=True, demo_mode=False, sampler=None, peers_path=None):
+    def __init__(self, hub_enabled=True, demo_mode=False, sampler=None, peers_path=None, updater_instance=None):
         self._lock = threading.Lock()
         self._refresh = threading.Event()
         self._refresh_generation = 0
@@ -242,6 +284,7 @@ class Hub:
         self.demo_mode = demo_mode
         self.sampler = sampler
         self.peers_path = peers_path
+        self.updater = updater_instance if updater_instance is not None else updater.Updater(demo_mode=demo_mode)
         self.self_device_id = sampler.identity["device_id"] if sampler is not None else None
         if demo_mode:
             self._seed_demo()
@@ -250,6 +293,7 @@ class Hub:
         if self.demo_mode:
             self._start_thread(self._sample_loop)
         else:
+            self.updater.start()
             if self.sampler is not None:
                 self._update_local(self.sampler.sample())
                 self._start_thread(self._sample_loop)
@@ -312,20 +356,26 @@ class Hub:
         return self.get_device_history("local")
 
     def get_devices_payload(self):
+        update_status = self.updater.status()
         with self._lock:
             local = self._devices["local"]
             peers = sorted(
                 (device for device in self._devices.values() if device.id != "local"),
                 key=lambda device: (device.status == "offline", device.name.lower()),
             )
+            devices = [device.payload() for device in [local] + peers]
+            for device in devices:
+                device["update_available"] = updater.is_newer(
+                    update_status["latest_version"], device.get("version"),
+                )
             return {
                 "hub": {
                     "id": "local", "device_id": self.self_device_id, "host": local.name,
                     "version": metrics.VERSION, "hub_enabled": self.hub_enabled,
                     "tailscale_online": self._tailscale_online, "discovering": self._discovering,
-                    "last_scan": self._last_scan,
+                    "last_scan": self._last_scan, "update": update_status,
                 },
-                "devices": [device.payload() for device in [local] + peers],
+                "devices": devices,
             }
 
     def get_device_now(self, device_id):
@@ -346,6 +396,101 @@ class Hub:
                 self._negative.clear()
                 self._refresh_generation += 1
                 self._refresh.set()
+
+    def _set_peer_state(
+        self, device, state, supported=True, error=None, from_version=None, target_version=None,
+    ):
+        public = {
+            "state": state, "supported": supported, "error": error,
+            "from_version": from_version, "target_version": target_version,
+        }
+        with self._lock:
+            device.update_state = dict(public)
+            device._update_started_at = time.monotonic()
+        return public
+
+    def trigger_peer_update(self, device_id):
+        if device_id == "local":
+            return self.updater.start_update()
+        update_status = self.updater.status()
+        if not update_status["web_update_enabled"]:
+            return 403, {
+                "id": device_id, "state": "disabled", "supported": True,
+                "error": update_status["self_update_reason"] or "Web updates are disabled",
+            }
+        with self._lock:
+            device = self._devices.get(device_id)
+            if device is None:
+                return 404, {"error": "Not found"}
+            if device.status == "offline" or not device.url:
+                return 409, {"id": device_id, "state": "offline", "error": "Device is offline"}
+            url = device.url
+            current_ver = (device.now or {}).get("version")
+        status, data = post_json(
+            url, "/api/update", payload={}, timeout=15, headers={"X-Tailpulse-Action": "update"},
+        )
+        err = data.get("error") if isinstance(data, dict) else None
+        if status is None:
+            st = self._set_peer_state(device, "error", True, "Could not reach peer", current_ver)
+            return 502, {"id": device_id, **st}
+        if status in (404, 405, 501):
+            st = self._set_peer_state(
+                device, "unsupported", False,
+                "Peer runs an older version without remote self-update. "
+                "Update it via CLI ('tailpulse update' or install.ps1).",
+                current_ver,
+            )
+            return 422, {"id": device_id, **st}
+        if status == 403:
+            st = self._set_peer_state(
+                device, "disabled", True, err or "Web updates are disabled on peer", current_ver,
+            )
+            return 403, {"id": device_id, **st}
+        if status in (200, 202):
+            peer_state = data.get("state") if isinstance(data, dict) else None
+            if status == 200 and peer_state == "up_to_date":
+                with self._lock:
+                    device.update_state = None
+                return 200, {"id": device_id, "state": "up_to_date", "supported": True, "error": None, "peer": data}
+            target_ver = (data.get("target_version") or data.get("latest_version")) if isinstance(data, dict) else None
+            st = self._set_peer_state(device, "updating", True, None, current_ver, target_ver)
+            return 202, {"id": device_id, **st, "peer": data}
+        st = self._set_peer_state(
+            device, "error", True, err or f"Peer returned HTTP {status}", current_ver,
+        )
+        return status, {"id": device_id, **st}
+
+    def trigger_fleet_update(self):
+        update_status = self.updater.status()
+        if not update_status["web_update_enabled"]:
+            return 403, {
+                "error": update_status["self_update_reason"] or "Web updates are disabled",
+                "hub": update_status, "peers": [],
+            }
+        if update_status["latest_version"] is None and not self.demo_mode:
+            update_status = self.updater.check_now(force=True)
+        latest = update_status["latest_version"]
+        with self._lock:
+            peer_ids = [
+                device.id for device in self._devices.values()
+                if device.id != "local" and device.url and device.status != "offline"
+                and updater.is_newer(latest, (device.now or {}).get("version"))
+            ]
+        peer_results = []
+        if peer_ids:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                futures = {pool.submit(self.trigger_peer_update, peer_id): peer_id for peer_id in peer_ids}
+                for future in as_completed(futures):
+                    peer_id = futures[future]
+                    code, body = future.result()
+                    peer_results.append({"id": peer_id, "status": code, **body})
+            peer_results.sort(key=lambda item: item["id"])
+        if update_status["update_available"] and update_status["can_self_update"]:
+            hub_code, hub_body = self.updater.start_update()
+        else:
+            hub_code, hub_body = 200, update_status
+        overall = 202 if hub_code == 202 or any(r["status"] == 202 for r in peer_results) else 200
+        return overall, {"hub": {"status": hub_code, **hub_body}, "peers": peer_results}
 
     def _discovery_loop(self):
         while True:
@@ -562,6 +707,32 @@ class Hub:
                 return
             with self._lock:
                 peer.update(snapshot, seen)
+                updating_state = dict(peer.update_state) if (
+                    peer.update_state and peer.update_state.get("state") == "updating"
+                ) else None
+                started_at = peer._update_started_at or 0
+            if updating_state is not None:
+                peer_update = fetch_json(peer.url, "/api/update", 2.5)
+                if isinstance(peer_update, dict):
+                    pstate = peer_update.get("state")
+                    if pstate == "error":
+                        self._set_peer_state(
+                            peer, "error", True,
+                            peer_update.get("error") or "Update failed on peer",
+                            updating_state.get("from_version"),
+                            updating_state.get("target_version"),
+                        )
+                    elif pstate in ("idle", "up_to_date"):
+                        with self._lock:
+                            peer.update_state = None
+                            peer._update_started_at = None
+                elif time.monotonic() - started_at > 180:
+                    self._set_peer_state(
+                        peer, "error", True,
+                        "Peer update timed out without reporting a new version",
+                        updating_state.get("from_version"),
+                        updating_state.get("target_version"),
+                    )
         finally:
             with self._lock:
                 peer.polling = False
