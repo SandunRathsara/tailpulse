@@ -67,6 +67,31 @@ class MetricsTests(unittest.TestCase):
                 })
                 find_battery.assert_called_once_with("/sys/class/power_supply/BAT*/")
 
+    def test_unknown_battery_power_source(self):
+        cases = (
+            ("adapter online", "Linux", {"ADP1": "1", "usb": "0"}, True),
+            ("online 2", "Linux", {"ADP1": "0", "usb": "2"}, True),
+            ("all offline", "Linux", {"ADP1": "0", "usb": "0"}, False),
+            ("unreadable", "Linux", {"ADP1": None}, None),
+            ("macOS", "Darwin", {"ADP1": "1"}, None),
+            ("Windows", "Windows", {"ADP1": "1"}, None),
+        )
+        self.psutil.sensors_battery.return_value = SimpleNamespace(percent=80, power_plugged=None, secsleft=-1)
+        for name, system, adapters, plugged in cases:
+            files = {("BAT0", "type"): "Battery", ("BAT0", "online"): "1", ("BAT0", "status"): "Not charging"}
+            for adapter, online in adapters.items():
+                files.update({(adapter, "type"): "Mains", (adapter, "online"): online})
+            self.system.return_value = system
+            with self.subTest(name), patch.object(
+                metrics.glob, "glob", side_effect=lambda pattern: [
+                    "/sys/class/power_supply/" + entry + "/"
+                    for entry in (["BAT0"] if "BAT" in pattern else ["BAT0", *adapters])
+                ],
+            ), patch.object(
+                metrics, "read_sys", side_effect=lambda path: files.get((path.parent.name, path.name)),
+            ), patch.object(metrics, "command_output", return_value=""):
+                self.assertIs(metrics.battery(self.psutil)["plugged"], plugged)
+
     def test_linux_disks_filter_virtual_and_system_mounts(self):
         self.psutil.disk_partitions.return_value = [
             partition("/dev/sdb1", "/media/data", "ext4"),

@@ -364,6 +364,13 @@ def linux_battery_details():
     return watts, health, read_sys(base / "status") or ""
 
 
+def linux_plugged():
+    supplies = [Path(path) for path in glob.glob("/sys/class/power_supply/*/")]
+    online = {read_sys(supply / "online") for supply in supplies if read_sys(supply / "type") != "Battery"} - {None}
+    # 1 is a fixed supply, 2 a programmable one (USB-C PD).
+    return online != {"0"} if online else None
+
+
 def macos_battery_details(plugged, percent):
     output = command_output(["ioreg", "-rc", "AppleSmartBattery"], 1)
     fields = dict(re.findall(r'"([^"]+)"\s*=\s*(-?\d+|Yes|No)\s*$', output, re.MULTILINE))
@@ -390,7 +397,7 @@ def macos_battery_details(plugged, percent):
 def battery_status(plugged, percent):
     if plugged:
         return "Full" if percent >= 99 else "Charging"
-    return "Discharging"
+    return "Discharging" if plugged is False else ""
 
 
 def battery(psutil):
@@ -400,10 +407,13 @@ def battery(psutil):
         return None
     if battery_info is None:
         return None
-    plugged, percent = bool(battery_info.power_plugged), battery_info.percent
+    plugged, percent = battery_info.power_plugged, battery_info.percent
     system = os_type()
     if system == "linux":
         watts, health, status = linux_battery_details()
+        # psutil only knows adapters named AC0/AC, so it can report None while plugged in.
+        if plugged is None:
+            plugged = linux_plugged()
     elif system == "macos":
         watts, health, status, plugged = macos_battery_details(plugged, percent)
     else:
@@ -762,4 +772,6 @@ def demo_snapshot(t, boot, profile="linux"):
         }
         for process, name in zip(snapshot["procs"], names[system]):
             process["name"] = name
+    if profile == "macos":
+        snapshot["battery"].update(plugged=False, status="Discharging", secsleft=15600, watts=9.6)
     return snapshot

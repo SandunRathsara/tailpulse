@@ -41,7 +41,7 @@ Run this as your normal user on Linux or macOS. With Tailscale connected and Ser
 | **CPU** | Total usage, 5-minute history chart, per-core bars, clock speed, load averages |
 | **Memory** | Used / total (excluding file cache), swap |
 | **Temperature** | CPU package and core temps on Linux (`coretemp`, `k10temp`, `zenpower`, `cpu_thermal`) and Apple Silicon macOS (IOKit HID sensors) |
-| **Battery** | Charge, charging state, power draw in watts, time remaining. On machines without a battery, this gauge shows root disk usage |
+| **Battery** | Charge, plugged in / unplugged, charging state, power draw in watts, time remaining. On machines without a battery, this gauge shows root disk usage |
 | **Network** | Live download/upload speed chart across physical interfaces |
 | **Disk** | Usage per filesystem, read/write throughput |
 | **Processes** | Top 6 by CPU, with memory |
