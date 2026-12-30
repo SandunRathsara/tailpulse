@@ -118,7 +118,7 @@
 
   .gauges { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
   .gauge { position: relative; padding: 16px 14px 14px; text-align: center; }
-  .gauge svg { width: 100%; max-width: 132px; display: block; margin: 0 auto; transform: rotate(135deg); overflow: visible; }
+  .gauge > svg { width: 100%; max-width: 132px; display: block; margin: 0 auto; transform: rotate(135deg); overflow: visible; }
   .gauge .track, .gauge .arc { fill: none; stroke-width: 9; stroke-linecap: round; }
   .gauge .track { stroke: var(--track); }
   .gauge .arc { transition: stroke-dashoffset .9s cubic-bezier(.2,.8,.2,1); }
@@ -128,6 +128,9 @@
   .gauge .lbl { margin-top: -8px; font-size: 13px; font-weight: 650; }
   .gauge .sub { font-size: 12px; color: var(--muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .gauge.hot .val { color: var(--hot); }
+  .plug { display: inline-block; width: 1.15em; height: 1.15em; margin-left: 3px; vertical-align: -.2em; color: var(--muted);
+    fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
+  .plug.off { color: var(--tmp); }
 
   .spark { width: 100%; height: 78px; display: block; margin-top: 12px; overflow: visible; }
   .spark path.line { fill: none; stroke-width: 2; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
@@ -299,6 +302,9 @@ const fmtDur = s => {
 };
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
+const plugIcon = plugged => typeof plugged !== 'boolean' ? ''
+  : `<svg class="plug${plugged ? '' : ' off'}" viewBox="0 0 24 24" role="img" aria-label="${plugged ? 'Plugged in' : 'Unplugged'}"><path d="M12 22v-5M9 8V2M15 8V2M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z${plugged ? '' : 'M3 3l18 18'}"/></svg>`;
+
 // 270° gauges
 const R = 42, ARC = 2 * Math.PI * R * 0.75;
 const GAUGES = [
@@ -320,7 +326,7 @@ $('gauges').innerHTML = GAUGES.map(g => `
 
 const DISK_GAUGE = { id: 'bat', label: 'Disk', hot: 90, grad: 'mem' };
 
-function setGauge(g, value, sub) {
+function setGauge(g, value, sub, icon = '') {
   const el = $('gauge-' + g.id);
   const arc = el.querySelector('.arc');
   const pct = Math.max(0, Math.min(1, (value ?? 0) / 100));
@@ -330,7 +336,7 @@ function setGauge(g, value, sub) {
   el.classList.toggle('hot', hot);
   el.querySelector('.n').textContent = value == null ? '–' : Math.round(value);
   el.querySelector('.u').hidden = value == null;
-  el.querySelector('.lbl').textContent = g.label;
+  el.querySelector('.lbl').innerHTML = g.label + icon;
   el.querySelector('.sub').textContent = sub || ' ';
 }
 
@@ -365,10 +371,12 @@ function renderMetrics(s) {
   setGauge(GAUGES[2], s.temp, s.temp == null ? 'no sensor' : hottest != null ? `hottest core ${hottest}°` : 'package');
   const b = s.battery;
   if (b) {
-    let sub = b.status === 'Charging' ? 'Charging' : b.status === 'Full' || (b.plugged && b.percent >= 99) ? 'Full · plugged in'
-      : b.plugged ? 'Plugged in' : b.secsleft ? `${fmtDur(b.secsleft)} left` : 'On battery';
-    if (b.watts && b.status !== 'Full') sub += ` · ${b.watts} W`;
-    setGauge(GAUGES[3], b.percent, sub);
+    let sub = b.status === 'Full' ? 'Full' : '';
+    if (b.status === 'Charging') sub = 'Charging';
+    else if (b.plugged === true) sub = sub || b.percent >= 99 ? 'Full · plugged in' : 'Plugged in';
+    else if (b.plugged === false) sub = b.secsleft ? `${fmtDur(b.secsleft)} left` : 'On battery';
+    if (b.watts && b.status !== 'Full') sub += `${sub && ' · '}${b.watts} W`;
+    setGauge(GAUGES[3], b.percent, sub, plugIcon(b.plugged));
   } else {
     const root = s.disks?.[0];
     setGauge(DISK_GAUGE, root?.percent, root ? `${fmtB(root.used ?? 0, 0)} of ${fmtB(root.total ?? 0, 0)}` : '');
@@ -463,7 +471,7 @@ function deviceCard(d) {
       ${fleetStat('CPU', cpu, '%', cpu >= 90)}
       ${fleetStat('RAM', ram, '%', ram >= 90)}
       ${fleetStat('Temp', temp, '°', temp != null && temp >= 85)}
-      ${battery ? fleetStat('Bat', battery.percent, '%', battery.percent != null && battery.percent <= 15)
+      ${battery ? fleetStat('Bat' + plugIcon(battery.plugged), battery.percent, '%', battery.percent != null && battery.percent <= 15)
         : fleetStat('Disk', disk, '%', disk >= 90)}
     </div>
     ${!s && status !== 'live' ? '<div class="empty">No snapshot yet</div>' : ''}
