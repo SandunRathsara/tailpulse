@@ -7,11 +7,12 @@
 # Re-run it any time to update. Environment overrides:
 #   TAILPULSE_PORT=61210        local port (127.0.0.1 only)
 #   TAILPULSE_HTTPS_PORT=8456   tailnet HTTPS port
-#   TAILPULSE_REF=main          git branch or tag to install
+#   TAILPULSE_REF=v1.2.3        release tag, branch, or commit to install
+#                               (default: latest stable release; use main for bleeding edge)
 set -euo pipefail
 
-REPO="SandunRathsara/tailpulse"
-REF="${TAILPULSE_REF:-main}"
+REPO="${TAILPULSE_REPO:-SandunRathsara/tailpulse}"
+REF=""
 APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/tailpulse"
 CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/tailpulse"
 CONF="$CONF_DIR/env"
@@ -49,21 +50,134 @@ fi
 command -v python3 >/dev/null || die "python3 is required. Install it with your package manager."
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' || die "Python 3.8 or newer is required."
 
-step "Installing tailpulse ($REF)"
+http_get() {
+  if command -v curl >/dev/null; then curl -fsSL "$1"
+  elif command -v wget >/dev/null; then wget -qO- "$1"
+  else return 1; fi
+}
+
+latest_release() {
+  python3 - "$REPO" <<'PY'
+import json
+import re
+import sys
+import urllib.error
+import urllib.request
+
+repo = sys.argv[1]
+req = urllib.request.Request(
+    f"https://api.github.com/repos/{repo}/releases/latest",
+    headers={"Accept": "application/vnd.github+json", "User-Agent": "tailpulse-installer"},
+)
+try:
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.load(resp)
+except urllib.error.HTTPError as exc:
+    sys.exit(2 if exc.code == 404 else 1)
+except OSError:
+    sys.exit(1)
+
+if not isinstance(data, dict) or data.get("draft") or data.get("prerelease"):
+    sys.exit(2)
+tag = data.get("tag_name") or ""
+if not re.match(r"^v[0-9]+\.[0-9]+\.[0-9]+$", tag):
+    sys.exit(2)
+print(tag)
+PY
+}
+
+download_release_asset() { # download_release_asset URL DEST -> 0 ok, 2 not-found (404), 1 error
+  python3 - "$1" "$2" <<'PY'
+import shutil
+import sys
+import urllib.error
+import urllib.request
+
+url, dest = sys.argv[1], sys.argv[2]
+req = urllib.request.Request(url, headers={"User-Agent": "tailpulse-installer"})
+try:
+    with urllib.request.urlopen(req, timeout=30) as resp, open(dest, "wb") as out:
+        shutil.copyfileobj(resp, out)
+except urllib.error.HTTPError as exc:
+    sys.exit(2 if exc.code == 404 else 1)
+except OSError:
+    sys.exit(1)
+PY
+}
 
 # 1. Get the source: use the checkout this script lives in, or download it.
 SRC=""
 SELF="${BASH_SOURCE[0]:-}"
 if [[ -n "$SELF" && -f "$SELF" && -f "$(dirname "$SELF")/app/server.py" ]]; then
   SRC="$(cd "$(dirname "$SELF")" && pwd)"
+  REF="${TAILPULSE_REF:-local}"
 else
+  command -v curl >/dev/null || command -v wget >/dev/null || die "curl or wget is required to download tailpulse."
+  if [[ -n "${TAILPULSE_REF:-}" ]]; then
+    REF="$TAILPULSE_REF"
+  else
+    rc=0
+    REF="$(latest_release)" || rc=$?
+    if [[ "$rc" -eq 2 ]]; then
+      warn "No stable GitHub Release found for $REPO; falling back to main."
+      REF="main"
+    elif [[ "$rc" -ne 0 ]]; then
+      die "Couldn't query GitHub Releases for $REPO (network error or rate limit). Retry later, or set TAILPULSE_REF=main."
+    fi
+  fi
   TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
-  URL="https://codeload.github.com/$REPO/tar.gz/$REF"
-  if command -v curl >/dev/null; then curl -fsSL "$URL" | tar -xz -C "$TMP" --strip-components=1
-  elif command -v wget >/dev/null; then wget -qO- "$URL" | tar -xz -C "$TMP" --strip-components=1
-  else die "curl or wget is required to download tailpulse."; fi
-  SRC="$TMP"
+  mkdir -p "$TMP/src"
+  if [[ "$REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    archive="$TMP/tailpulse-$REF.tar.gz"
+    sums="$TMP/SHA256SUMS.txt"
+    release_base="https://github.com/$REPO/releases/download/$REF"
+    rc_arch=0
+    download_release_asset "$release_base/tailpulse-$REF.tar.gz" "$archive" || rc_arch=$?
+    rc_sums=0
+    if [[ "$rc_arch" -eq 0 ]]; then
+      download_release_asset "$release_base/SHA256SUMS.txt" "$sums" || rc_sums=$?
+    fi
+    if [[ "$rc_arch" -eq 0 && "$rc_sums" -eq 0 ]]; then
+      python3 - "$archive" "$sums" "tailpulse-$REF.tar.gz" <<'PY' || die "Checksum verification failed for tailpulse-$REF.tar.gz."
+import hashlib
+import hmac
+import sys
+
+archive, sums, name = sys.argv[1:]
+expected = None
+with open(sums, encoding="utf-8") as handle:
+    for line in handle:
+        parts = line.split()
+        if len(parts) >= 2:
+            entry = parts[1].lstrip("*")
+            if entry.startswith("./"):
+                entry = entry[2:]
+            if entry == name:
+                expected = parts[0].lower()
+                break
+if not expected:
+    sys.exit(1)
+digest = hashlib.sha256()
+with open(archive, "rb") as handle:
+    for chunk in iter(lambda: handle.read(1 << 20), b""):
+        digest.update(chunk)
+sys.exit(0 if hmac.compare_digest(digest.hexdigest().lower(), expected) else 1)
+PY
+      tar -xzf "$archive" -C "$TMP/src" --strip-components=1
+    elif [[ "$rc_arch" -eq 2 || "$rc_sums" -eq 2 ]]; then
+      rm -f "$archive" "$sums"
+      warn "Release $REF has no verified archive assets (404); downloading source tarball instead."
+      http_get "https://codeload.github.com/$REPO/tar.gz/$REF" | tar -xz -C "$TMP/src" --strip-components=1
+    else
+      die "Failed to download release assets for $REF. Retry later, or set TAILPULSE_REF=main."
+    fi
+  else
+    http_get "https://codeload.github.com/$REPO/tar.gz/$REF" | tar -xz -C "$TMP/src" --strip-components=1
+  fi
+  SRC="$TMP/src"
 fi
+
+step "Installing tailpulse ($REF)"
 
 # 2. Copy the app (keeps an existing venv across updates).
 if [[ "$OS" == Linux ]]; then
@@ -122,6 +236,12 @@ elif ! grep -q '^TAILPULSE_PORT=' "$CONF"; then
   set_conf TAILPULSE_PORT "$p"
 fi
 [[ -n "${TAILPULSE_HTTPS_PORT:-}" ]] && set_conf TAILPULSE_HTTPS_PORT "$TAILPULSE_HTTPS_PORT"
+for key in TAILPULSE_WEB_UPDATE TAILPULSE_UPDATE_CHECK TAILPULSE_UPDATE_INTERVAL TAILPULSE_REPO; do
+  val="$(printenv "$key" 2>/dev/null || true)"
+  if [[ -n "$val" ]]; then
+    set_conf "$key" "$val"
+  fi
+done
 if [[ "$mode" == peer ]]; then
   set_conf TAILPULSE_HUB 0
   set_conf TAILPULSE_BIND tailscale

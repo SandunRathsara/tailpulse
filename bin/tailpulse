@@ -3,7 +3,7 @@
 # https://github.com/SandunRathsara/tailpulse
 set -euo pipefail
 
-REPO="SandunRathsara/tailpulse"
+REPO="${TAILPULSE_REPO:-SandunRathsara/tailpulse}"
 APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/tailpulse"
 CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/tailpulse"
 CONF="$CONF_DIR/env"
@@ -29,6 +29,111 @@ set_conf() { # set_conf KEY VALUE
   grep -v "^$1=" "$CONF" > "$tmp" || true
   echo "$1=$2" >> "$tmp"
   mv "$tmp" "$CONF"
+}
+
+http_get() {
+  if command -v curl >/dev/null; then curl -fsSL "$1"
+  elif command -v wget >/dev/null; then wget -qO- "$1"
+  else return 1; fi
+}
+
+latest_stable_release() { # stdout tag; exit 0 ok, 2 no release (404), 1 error
+  python3 - "$REPO" <<'PY'
+import json
+import re
+import sys
+import urllib.error
+import urllib.request
+
+repo = sys.argv[1]
+req = urllib.request.Request(
+    f"https://api.github.com/repos/{repo}/releases/latest",
+    headers={"Accept": "application/vnd.github+json", "User-Agent": "tailpulse-cli"},
+)
+try:
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.load(resp)
+except urllib.error.HTTPError as exc:
+    sys.exit(2 if exc.code == 404 else 1)
+except OSError:
+    sys.exit(1)
+
+if not isinstance(data, dict) or data.get("draft") or data.get("prerelease"):
+    sys.exit(2)
+tag = data.get("tag_name") or ""
+if not re.match(r"^v[0-9]+\.[0-9]+\.[0-9]+$", tag):
+    sys.exit(2)
+print(tag)
+PY
+}
+
+semver_gt() { # semver_gt CANDIDATE CURRENT
+  python3 - "$1" "$2" <<'PY'
+import re
+import sys
+
+
+def parse(value):
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", value or "")
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
+candidate, current = parse(sys.argv[1]), parse(sys.argv[2])
+if candidate is None:
+    sys.exit(2)
+if current is None:
+    sys.exit(0)
+sys.exit(0 if candidate > current else 1)
+PY
+}
+
+cmd_update() {
+  local check=0 ref_arg=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --check) check=1 ;;
+      --ref)
+        [[ $# -ge 2 && -n "$2" ]] || die "Usage: tailpulse update [--check | --ref REF]"
+        ref_arg="$2"
+        shift ;;
+      *) die "Unknown option for update: $1. Usage: tailpulse update [--check | --ref REF]" ;;
+    esac
+    shift
+  done
+
+  if [[ "$check" == 1 ]]; then
+    [[ -z "$ref_arg" ]] || die "Usage: tailpulse update [--check | --ref REF]"
+    local current latest
+    current="$("$APP_DIR/python" "$APP_DIR/app/server.py" --version 2>/dev/null || echo unknown)"
+    latest="$(latest_stable_release)" || die "Couldn't find a stable GitHub Release for $REPO."
+    if semver_gt "$latest" "$current"; then
+      ok "Update available: $current -> $latest"
+      echo "  https://github.com/$REPO/releases/tag/$latest"
+      echo "  Run 'tailpulse update' to install it."
+    else
+      ok "tailpulse is up to date ($current)."
+    fi
+    return 0
+  fi
+
+  command -v curl >/dev/null || command -v wget >/dev/null || die "curl or wget is required to update tailpulse."
+  local ref mode=--hub rc=0
+  if [[ -n "$ref_arg" ]]; then
+    ref="$ref_arg"
+  elif [[ -n "${TAILPULSE_REF:-}" ]]; then
+    ref="$TAILPULSE_REF"
+  else
+    ref="$(latest_stable_release)" || rc=$?
+    if [[ "$rc" -eq 2 ]]; then
+      warn "No stable GitHub Release found for $REPO; falling back to main."
+      ref=main
+    elif [[ "$rc" -ne 0 ]]; then
+      die "Couldn't query GitHub Releases for $REPO (network error or rate limit). Retry later, or pass --ref main."
+    fi
+  fi
+  if [[ "${TAILPULSE_HUB:-}" == 0 && "${TAILPULSE_BIND:-}" == tailscale ]]; then mode=--peer; fi
+  http_get "https://raw.githubusercontent.com/$REPO/$ref/install.sh" |
+    TAILPULSE_REPO="$REPO" TAILPULSE_REF="$ref" TAILPULSE_HUB="${TAILPULSE_HUB:-1}" TAILPULSE_BIND="${TAILPULSE_BIND:-localhost}" bash -s -- "$mode"
 }
 
 # --- Tailscale helpers ------------------------------------------------------
@@ -392,7 +497,7 @@ Usage: tailpulse <command>
   peers [list|add|remove|hide|unhide]  Manage peers
   logs              Follow the service logs
   restart           Restart the service
-  update            Update to the latest version
+  update [--check | --ref REF]  Update to the latest stable release
   uninstall         Remove tailpulse completely
   version           Print the installed version
 
@@ -415,11 +520,7 @@ case "${1:-help}" in
     if [[ "$OS" == Darwin ]]; then exec tail -n 50 -f "$HOME/Library/Logs/tailpulse.log"; fi
     exec journalctl --user -u tailpulse -f ;;
   restart) cmd_restart ;;
-  update)
-    mode=--hub
-    if [[ "${TAILPULSE_HUB:-}" == 0 && "${TAILPULSE_BIND:-}" == tailscale ]]; then mode=--peer; fi
-    curl -fsSL "https://raw.githubusercontent.com/$REPO/main/install.sh" |
-      TAILPULSE_HUB="${TAILPULSE_HUB:-1}" TAILPULSE_BIND="${TAILPULSE_BIND:-localhost}" bash -s -- "$mode" ;;
+  update) shift; cmd_update "$@" ;;
   uninstall) cmd_uninstall ;;
   version|--version|-v) "$APP_DIR/python" "$APP_DIR/app/server.py" --version 2>/dev/null || echo unknown ;;
   help|-h|--help) usage ;;

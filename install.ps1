@@ -3,7 +3,7 @@ param(
     [switch]$Peer,
     [switch]$Hub,
     [int]$Port = 0,
-    [string]$Ref = "main"
+    [string]$Ref = $env:TAILPULSE_REF
 )
 $ErrorActionPreference = 'Stop'
 if ($Peer -and $Hub) { throw 'Choose either -Peer or -Hub.' }
@@ -11,18 +11,85 @@ if ($PSBoundParameters.ContainsKey('Port') -and ($Port -lt 1 -or $Port -gt 65535
     throw '-Port must be between 1 and 65535.'
 }
 
+$repo = if ($env:TAILPULSE_REPO) { $env:TAILPULSE_REPO } else { 'SandunRathsara/tailpulse' }
+function Get-HttpStatusCode($ErrorRecord) {
+    try { return [int]$ErrorRecord.Exception.Response.StatusCode } catch { return 0 }
+}
 $tempDir = $null
 try {
     $source = $PSScriptRoot
     if (!$source -or !(Test-Path -LiteralPath (Join-Path $source 'app\server.py'))) {
         $tempDir = Join-Path ([IO.Path]::GetTempPath()) ([IO.Path]::GetRandomFileName())
         [void][IO.Directory]::CreateDirectory($tempDir)
+        if (!$Ref) {
+            try {
+                $release = Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers @{
+                    'User-Agent' = 'tailpulse-installer'
+                    'Accept' = 'application/vnd.github+json'
+                } -ErrorAction Stop
+                if ($release -and !$release.draft -and !$release.prerelease -and
+                    $release.tag_name -match '^v\d+\.\d+\.\d+$') {
+                    $Ref = $release.tag_name
+                } else {
+                    Write-Warning "No stable GitHub Release found for $repo; falling back to main."
+                    $Ref = 'main'
+                }
+            } catch {
+                if ((Get-HttpStatusCode $_) -eq 404) {
+                    Write-Warning "No stable GitHub Release found for $repo; falling back to main."
+                    $Ref = 'main'
+                } else {
+                    throw "Couldn't query GitHub Releases for $repo (network error or rate limit). Retry later, or pass -Ref main."
+                }
+            }
+        }
         $archive = Join-Path $tempDir 'tailpulse.zip'
         $encodedRef = [uri]::EscapeDataString($Ref)
-        $url = "https://codeload.github.com/SandunRathsara/tailpulse/zip/refs/heads/$encodedRef"
-        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $archive
-        Expand-Archive -LiteralPath $archive -DestinationPath $tempDir
-        $source = (Get-ChildItem -LiteralPath $tempDir -Directory | Select-Object -First 1).FullName
+        $downloaded = $false
+        if ($Ref -match '^v\d+\.\d+\.\d+$') {
+            $releaseBase = "https://github.com/$repo/releases/download/$encodedRef"
+            $releaseArchive = Join-Path $tempDir "tailpulse-$Ref.zip"
+            $sumsFile = Join-Path $tempDir 'SHA256SUMS.txt'
+            $haveAssets = $false
+            $assetsMissing = $false
+            try {
+                Invoke-WebRequest -UseBasicParsing -Uri "$releaseBase/tailpulse-$encodedRef.zip" -OutFile $releaseArchive
+                Invoke-WebRequest -UseBasicParsing -Uri "$releaseBase/SHA256SUMS.txt" -OutFile $sumsFile
+                $haveAssets = $true
+            } catch {
+                if ((Get-HttpStatusCode $_) -eq 404) {
+                    $assetsMissing = $true
+                } else {
+                    throw "Failed to download release assets for $Ref. Retry later, or pass -Ref main. ($($_.Exception.Message))"
+                }
+            }
+            if ($haveAssets) {
+                $archiveName = "tailpulse-$Ref.zip"
+                $expected = $null
+                foreach ($line in Get-Content -LiteralPath $sumsFile) {
+                    if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$' -and ($Matches[2] -replace '^\./', '') -eq $archiveName) {
+                        $expected = $Matches[1]
+                        break
+                    }
+                }
+                if (!$expected) { throw "SHA256SUMS.txt is missing an entry for $archiveName." }
+                $actual = (Get-FileHash -LiteralPath $releaseArchive -Algorithm SHA256).Hash
+                if (![string]::Equals($actual, $expected, [StringComparison]::OrdinalIgnoreCase)) {
+                    throw "SHA256 checksum mismatch for $archiveName."
+                }
+                Expand-Archive -LiteralPath $releaseArchive -DestinationPath $tempDir
+                $source = (Get-ChildItem -LiteralPath $tempDir -Directory | Select-Object -First 1).FullName
+                $downloaded = $true
+            } elseif ($assetsMissing) {
+                Write-Warning "Release $Ref has no verified archive assets (404); downloading source archive instead."
+            }
+        }
+        if (!$downloaded) {
+            $url = "https://codeload.github.com/$repo/zip/$encodedRef"
+            Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $archive
+            Expand-Archive -LiteralPath $archive -DestinationPath $tempDir
+            $source = (Get-ChildItem -LiteralPath $tempDir -Directory | Select-Object -First 1).FullName
+        }
     }
     . (Join-Path $source 'bin\tailpulse.ps1')
 
@@ -49,7 +116,8 @@ try {
         if (!$basePython) { throw 'Python 3.8 or newer is required. Install Python for your user and try again.' }
     }
 
-    Write-Host "==> Installing tailpulse ($Ref)"
+    $displayRef = if ($Ref) { $Ref } else { 'local' }
+    Write-Host "==> Installing tailpulse ($displayRef)"
     Stop-TailpulseService
     foreach ($dir in $AppDir, $ConfDir, $BinDir) { [void][IO.Directory]::CreateDirectory($dir) }
     if (!$venvOk) {
@@ -94,7 +162,7 @@ try {
         if (!$Port) { throw 'No free port found. Specify a port with -Port.' }
     }
 
-    foreach ($key in 'TAILPULSE_HOST', 'TAILPULSE_HTTPS_PORT', 'TAILPULSE_DOCKER_SOCK', 'TAILPULSE_PEERS_FILE') {
+    foreach ($key in 'TAILPULSE_HOST', 'TAILPULSE_HTTPS_PORT', 'TAILPULSE_DOCKER_SOCK', 'TAILPULSE_PEERS_FILE', 'TAILPULSE_WEB_UPDATE', 'TAILPULSE_UPDATE_CHECK', 'TAILPULSE_UPDATE_INTERVAL', 'TAILPULSE_REPO') {
         $override = [Environment]::GetEnvironmentVariable($key)
         if ($override) { $settings[$key] = $override }
     }
@@ -103,7 +171,7 @@ try {
     if (!$settings.TAILPULSE_HTTPS_PORT) { $settings.TAILPULSE_HTTPS_PORT = '8456' }
     if ($Hub) {
         $settings.TAILPULSE_HUB = '1'
-        $settings.TAILPULSE_BIND = if ($env:TAILPULSE_BIND) { $env:TAILPULSE_BIND } else { 'localhost' }
+        $settings.TAILPULSE_BIND = if ($env:TAILPULSE_BIND) { $env:TAILPULSE_BIND } elseif ($settings.TAILPULSE_BIND) { $settings.TAILPULSE_BIND } else { 'localhost' }
     } else {
         $settings.TAILPULSE_HUB = '0'
         $settings.TAILPULSE_BIND = 'tailscale'
@@ -193,7 +261,7 @@ with (root / "tailpulse.log").open("a", encoding="utf-8", buffering=1) as log:
         Write-Host 'If Windows Firewall blocks the peer endpoint, run in an elevated PowerShell:'
         Write-Host ('New-NetFirewallRule -DisplayName "tailpulse (Tailscale)" -Direction Inbound -Protocol TCP -LocalPort {0} -InterfaceAlias "*Tailscale*" -Action Allow' -f $Port)
     }
-    Write-Host "Manage it with: tailpulse status | url | peers | logs | restart | uninstall"
+    Write-Host "Manage it with: tailpulse status | url | peers | logs | restart | update | uninstall"
 } finally {
     if ($tempDir) { Remove-Item -LiteralPath $tempDir -Recurse -Force }
 }

@@ -110,6 +110,7 @@ tailpulse logs                                     Follow the service logs
 tailpulse restart                                  Restart the service
 tailpulse uninstall                                Remove the app and its settings
 tailpulse version                                  Print the installed version
+tailpulse update [--check | --ref REF]             Update to the latest stable release
 
 tailpulse peers list                               List devices, falling back to configured peers
 tailpulse peers add <host-or-url> [--name <alias>]  Add a manual peer
@@ -125,10 +126,9 @@ Linux and macOS also support these commands.
 ```text
 tailpulse share [--port N]  Publish over HTTPS with Tailscale Serve
 tailpulse unshare           Remove the Tailscale Serve entry
-tailpulse update            Re-run the installer to update
 ```
 
-On Windows, re-run `install.ps1` to update.
+Fresh installs (`install.sh` / `install.ps1`) and `tailpulse update` default to the latest stable GitHub Release with SHA256 verification. Set `TAILPULSE_REF=main` or pass `--ref main` (`-Ref main` to `install.ps1`) to install bleeding-edge `main`. Use `tailpulse update --check` to check for a newer release without installing it.
 
 ## Configuration
 
@@ -147,6 +147,9 @@ The `env` and `peers.json` files live in `~/.config/tailpulse/` on Linux and mac
 | `TAILPULSE_PROBE_HTTP_PORTS` | `61210` | Comma-separated HTTP ports to probe on Tailscale IPv4 addresses |
 | `TAILPULSE_PROBE_HTTPS_PORTS` | `8456` | Comma-separated HTTPS ports to probe on peer DNS names |
 | `TAILPULSE_DOCKER_SOCK` | `/var/run/docker.sock` on Linux | Docker socket override on Linux and macOS. macOS checks several common sockets by default. Windows uses the Docker CLI |
+| `TAILPULSE_WEB_UPDATE` | `1` | Set to `0` to disable web-triggered self-updates and remote peer updates (`POST /api/update*` returns `403`) |
+| `TAILPULSE_UPDATE_CHECK` | `1` | Set to `0` to disable background GitHub release polling |
+| `TAILPULSE_UPDATE_INTERVAL` | `21600` (min `300`) | Seconds between background GitHub release checks |
 
 Run `tailpulse restart` after editing `env`. For hub installs on Linux or macOS, you can also choose the Serve port at install time, for example `TAILPULSE_HTTPS_PORT=443 ./install.sh`.
 
@@ -187,8 +190,14 @@ Phone (PWA) --HTTPS--> tailscale serve --> Hub (local sampler + peer poller)
 | `GET /api/devices` | Hub status and the device list, including snapshots and CPU sparklines |
 | `GET /api/devices/<id>/now` | Latest snapshot for one device, with metadata in `_device` |
 | `GET /api/devices/<id>/history` | Up to 150 history points for one device |
+| `GET /api/update` | Current version, latest GitHub release, update availability, and self-update state. Add `?refresh=1` to force an immediate check |
+| `POST /api/update` | Trigger a verified self-update on the local instance (requires `X-Tailpulse-Action: update`) |
+| `POST /api/update/all` | Update outdated online peers first, then the hub (requires `X-Tailpulse-Action: update`) |
+| `POST /api/devices/<id>/update` | Trigger an update on a specific peer (`422` for legacy peers without remote self-update; requires `X-Tailpulse-Action: update`) |
 
 Use the `id` from the device list (`local` for the hub itself). Add `?refresh=1` to `/api/devices` to request a scan on an active hub. The response contains the current list while the scan runs in the background.
+
+The web UI uses the update endpoints to show available versions, update the whole fleet or one device, and track restart progress.
 
 For scripts, try `curl -s "$(tailpulse url)/api/now" | jq .cpu`.
 
@@ -196,7 +205,7 @@ For scripts, try `curl -s "$(tailpulse url)/api/now" | jq .cpu`.
 
 - Hubs listen on loopback by default. Peer mode adds a listener bound to the detected Tailscale IPv4 address, guarded to `100.64.0.0/10` for direct access over WireGuard. The server rejects wildcard bind addresses.
 - Anyone who can open the hub can see the metrics it collects from all peers. Use [Tailscale ACLs](https://tailscale.com/kb/1018/acls) to control access.
-- The metrics API exposes read-only GET endpoints. A rescan refreshes discovery in memory.
+- Metrics remain read-only GET endpoints. A rescan refreshes discovery in memory. Self-update actions are POST-only with CSRF protection (`X-Tailpulse-Action: update` plus `Origin`/`Referer` host verification), downloads are pinned to official GitHub Release assets and verified against `SHA256SUMS.txt` before an atomic swap with `app.prev` rollback, git checkouts never self-update, and web updates can be disabled with `TAILPULSE_WEB_UPDATE=0`.
 - The hub skips its own Tailscale entry and rejects snapshots that report its own device ID to avoid polling itself. Each peer response is capped at 512 KiB.
 - **Don't publish it with Tailscale Funnel.** There's no login, and it shows process names and system details.
 - tailpulse runs as your user. On Linux the service sets `NoNewPrivileges`. The containers card requires access to Docker.
@@ -267,6 +276,10 @@ python3 app/server.py          # real data (needs psutil)
 Edit `app/web/index.html` and reload. The screenshots in `docs/` are taken from `--demo` mode at 390×844.
 
 Issues and pull requests are welcome. Please keep it small: no runtime dependencies beyond `psutil`, and no build step.
+
+### Releases
+
+Cut releases from the Actions tab by running the manual **Release** workflow (`.github/workflows/release.yml`). It bumps `VERSION` in `app/metrics.py`, runs the 3-OS CI gate, builds reproducible archives with `SHA256SUMS.txt`, tags `vX.Y.Z`, and publishes the GitHub Release. See [`docs/release-and-updates.md`](docs/release-and-updates.md) for the full pipeline, update flow and security model.
 
 ## Uninstall
 

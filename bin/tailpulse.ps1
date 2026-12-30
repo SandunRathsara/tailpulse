@@ -230,6 +230,114 @@ function Invoke-Peers {
     Invoke-TailpulseApi '/api/devices?refresh=1' | Out-Null
 }
 
+function Get-LatestTailpulseRelease([string]$Repo = 'SandunRathsara/tailpulse') {
+    try {
+        $release = Invoke-RestMethod -UseBasicParsing -TimeoutSec 15 -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{
+            'User-Agent' = 'tailpulse-cli'
+            'Accept' = 'application/vnd.github+json'
+        } -ErrorAction Stop
+    } catch {
+        $status = 0
+        try { $status = [int]$_.Exception.Response.StatusCode } catch { }
+        if ($status -eq 404) { return @{ Status = 'none'; Release = $null } }
+        return @{ Status = 'error'; Release = $null }
+    }
+    if (!$release -or $release.draft -or $release.prerelease -or $release.tag_name -notmatch '^v\d+\.\d+\.\d+$') {
+        return @{ Status = 'none'; Release = $null }
+    }
+    @{ Status = 'ok'; Release = $release }
+}
+
+function Get-TailpulseVersion {
+    $python = Join-Path $AppDir '.venv\Scripts\python.exe'
+    try {
+        $output = & $python (Join-Path $AppDir 'app\server.py') --version 2>$null
+        if ($LASTEXITCODE -eq 0 -and $output) {
+            return ([string]($output | Select-Object -First 1)).Trim()
+        }
+    } catch { }
+    return $null
+}
+
+function ConvertTo-TailpulseVersion([string]$Text) {
+    if ($Text -match '(\d+)\.(\d+)\.(\d+)') {
+        return [version]::new([int]$Matches[1], [int]$Matches[2], [int]$Matches[3])
+    }
+    return $null
+}
+
+function Invoke-Update {
+    $check = $false
+    $refArg = $null
+    $index = 0
+    while ($index -lt $args.Count) {
+        $arg = [string]$args[$index]
+        switch ($arg) {
+            '--check' { $check = $true }
+            '--ref' {
+                if ($index + 1 -ge $args.Count -or !$args[$index + 1]) {
+                    throw 'Usage: tailpulse update [--check | --ref REF]'
+                }
+                $index++
+                $refArg = [string]$args[$index]
+            }
+            default { throw "Unknown option for update: $arg. Usage: tailpulse update [--check | --ref REF]" }
+        }
+        $index++
+    }
+    $repo = if ($env:TAILPULSE_REPO) { $env:TAILPULSE_REPO } elseif ($settings.TAILPULSE_REPO) { $settings.TAILPULSE_REPO } else { 'SandunRathsara/tailpulse' }
+    if ($check) {
+        if ($refArg) { throw 'Usage: tailpulse update [--check | --ref REF]' }
+        $current = Get-TailpulseVersion
+        $res = Get-LatestTailpulseRelease $repo
+        if ($res.Status -eq 'error') { throw "Couldn't query GitHub Releases for $repo (network error or rate limit)." }
+        if ($res.Status -ne 'ok') { throw "Couldn't find a stable GitHub Release for $repo." }
+        $latest = [string]$res.Release.tag_name
+        $currentVersion = if ($current) { ConvertTo-TailpulseVersion $current }
+        $latestVersion = ConvertTo-TailpulseVersion $latest
+        if (!$currentVersion) {
+            "Installed version is unknown; latest stable release is $latest."
+            "https://github.com/$repo/releases/tag/$latest"
+            return
+        }
+        if ($latestVersion -gt $currentVersion) {
+            "Update available: $current -> $latest"
+            "https://github.com/$repo/releases/tag/$latest"
+            "Run 'tailpulse update' to install it."
+        } else {
+            "tailpulse is up to date ($current)."
+        }
+        return
+    }
+    if ($refArg) {
+        $targetRef = $refArg
+    } elseif ($env:TAILPULSE_REF) {
+        $targetRef = $env:TAILPULSE_REF
+    } else {
+        $res = Get-LatestTailpulseRelease $repo
+        if ($res.Status -eq 'ok') {
+            $targetRef = [string]$res.Release.tag_name
+        } elseif ($res.Status -eq 'none') {
+            Write-Warning "No stable GitHub Release found for $repo; falling back to main."
+            $targetRef = 'main'
+        } else {
+            throw "Couldn't query GitHub Releases for $repo (network error or rate limit). Retry later, or pass --ref main."
+        }
+    }
+    $encodedRef = [uri]::EscapeDataString($targetRef)
+    $url = "https://raw.githubusercontent.com/$repo/$encodedRef/install.ps1"
+    $tempInstaller = Join-Path ([IO.Path]::GetTempPath()) ('tailpulse-install-' + [IO.Path]::GetRandomFileName() + '.ps1')
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tempInstaller
+        $installArgs = @{ Ref = $targetRef }
+        if ($settings.TAILPULSE_HUB -eq '1') { $installArgs.Hub = $true }
+        else { $installArgs.Peer = $true }
+        & $tempInstaller @installArgs
+    } finally {
+        if (Test-Path -LiteralPath $tempInstaller) { Remove-Item -LiteralPath $tempInstaller -Force }
+    }
+}
+
 function Show-TailpulseHelp {
     @'
 Usage: tailpulse <command>
@@ -239,6 +347,7 @@ Usage: tailpulse <command>
   peers [list|add|remove|hide|unhide]  Manage peers
   restart           Restart the service
   logs              Follow the service logs
+  update [--check | --ref REF]  Update to the latest stable release
   uninstall         Remove tailpulse completely
   version           Print the installed version
   help              Show this help
@@ -274,6 +383,10 @@ try {
         }
         'restart' { Stop-TailpulseService; Start-TailpulseService; 'Restarted.' }
         'logs' { Get-Content -LiteralPath $LogFile -Tail 50 -Wait }
+        'update' {
+            $updateArgs = @($args | Select-Object -Skip 1)
+            Invoke-Update @updateArgs
+        }
         'uninstall' {
             Stop-TailpulseService
             if (Get-TailpulseTask) { Unregister-ScheduledTask -TaskName tailpulse -TaskPath '\' -Confirm:$false }

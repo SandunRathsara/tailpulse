@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Serve the Tailpulse monitor and its read-only JSON API."""
+"""Serve the Tailpulse monitor, JSON API, and verified self-updates."""
 import argparse
 import ipaddress
 import json
@@ -9,7 +9,7 @@ import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote
+from urllib.parse import parse_qs, unquote, urlsplit
 
 if __package__:
     from . import metrics
@@ -81,6 +81,10 @@ class Handler(BaseHTTPRequestHandler):
             if "1" in parse_qs(query).get("refresh", []):
                 hub.trigger_refresh()
             return self._json(hub.get_devices_payload())
+        if path == "/api/update":
+            if "1" in parse_qs(query).get("refresh", []):
+                return self._json(hub.updater.check_now(force=False, min_interval=30.0))
+            return self._json(hub.updater.status())
         if path.startswith("/api/"):
             parts = path.split("/")
             if len(parts) == 5 and parts[2] == "devices":
@@ -111,6 +115,57 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(body, ctype, "no-cache")
         else:
             self.send_error(404)
+
+    def _check_csrf(self):
+        if self.headers.get("X-Tailpulse-Action", "").strip() != "update":
+            self._json({"error": "Missing or invalid X-Tailpulse-Action header"}, 403)
+            return False
+        host = self.headers.get("Host", "").strip().lower()
+        origin = self.headers.get("Origin")
+        if origin is not None:
+            if not host or urlsplit(origin).netloc.lower() != host:
+                self._json({"error": "Cross-origin request blocked"}, 403)
+                return False
+        else:
+            referer = self.headers.get("Referer")
+            if referer is not None:
+                if not host or urlsplit(referer).netloc.lower() != host:
+                    self._json({"error": "Cross-origin request blocked"}, 403)
+                    return False
+        return True
+
+    def do_POST(self):
+        length_header = self.headers.get("Content-Length")
+        if length_header is not None:
+            try:
+                length = int(length_header)
+            except (TypeError, ValueError):
+                self._json({"error": "Invalid Content-Length"}, 400)
+                return
+            if length < 0 or length > 65536:
+                self._json({"error": "Request body too large"}, 413)
+                return
+            self.rfile.read(length)
+        path, _, _ = self.path.partition("?")
+        hub = self.server.hub
+        if path == "/api/update":
+            if not self._check_csrf():
+                return
+            status, data = hub.updater.start_update()
+            return self._json(data, status)
+        if path == "/api/update/all":
+            if not self._check_csrf():
+                return
+            status, data = hub.trigger_fleet_update()
+            return self._json(data, status)
+        if path.startswith("/api/"):
+            parts = path.split("/")
+            if len(parts) == 5 and parts[2] == "devices" and parts[4] == "update":
+                if not self._check_csrf():
+                    return
+                status, data = hub.trigger_peer_update(unquote(parts[3]))
+                return self._json(data, status)
+        return self._json({"error": "Not found"}, 404)
 
 
 class Server(ThreadingHTTPServer):

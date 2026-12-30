@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -19,6 +20,38 @@ from app import hub, metrics, server
 
 def partition(device, mount, fstype, opts="rw"):
     return SimpleNamespace(device=device, mountpoint=mount, fstype=fstype, opts=opts)
+
+
+class FakeUpdater:
+    def __init__(self, status=None, start_result=None):
+        self.status_payload = {
+            "current_version": "1.0.2", "latest_version": "1.1.0", "latest_tag": "v1.1.0",
+            "release_url": None, "published_at": None, "notes": None,
+            "update_available": True, "state": "idle", "error": None, "checked_at": None,
+            "check_enabled": True, "web_update_enabled": True, "can_self_update": True,
+            "self_update_reason": None, "target_version": None, "started_at": None,
+        }
+        if status:
+            self.status_payload.update(status)
+        self.start_result = start_result or (202, {"state": "downloading", "target_version": "1.1.0"})
+        self.calls = []
+        self.check_result = None
+
+    def status(self):
+        return dict(self.status_payload)
+
+    def start(self):
+        self.calls.append(("start",))
+
+    def check_now(self, force=False, min_interval=0.0):
+        self.calls.append(("check_now", force, min_interval))
+        if self.check_result is not None:
+            self.status_payload.update(self.check_result)
+        return self.status()
+
+    def start_update(self):
+        self.calls.append(("start_update",))
+        return self.start_result
 
 
 class MetricsTests(unittest.TestCase):
@@ -363,6 +396,16 @@ class MockPeerHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.requests.append(self.path)
+        self._respond()
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length:
+            self.rfile.read(length)
+        self.server.post_requests.append((self.path, dict(self.headers)))
+        self._respond()
+
+    def _respond(self):
         status, body = self.server.responses.get(self.path, (404, b""))
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -380,6 +423,7 @@ class HubTests(unittest.TestCase):
         self.hub = hub.Hub(sampler=sampler, peers_path=self.config_path)
         self.listener = ThreadingHTTPServer(("127.0.0.1", 0), MockPeerHandler)
         self.listener.requests = []
+        self.listener.post_requests = []
         self.listener.responses = {}
         serve(self.listener, self.addCleanup)
         self.url = f"http://127.0.0.1:{self.listener.server_port}"
@@ -605,6 +649,208 @@ class HubTests(unittest.TestCase):
                 self.set_response("/api/now", bad)
                 self.assertIsNone(self.hub._fetch_now(self.url, 2))
 
+    def add_peer(self, device_id, version=None, status="live", url=None, name=None):
+        device = hub.Device(device_id, name or device_id, "manual", url or self.url)
+        snapshot = dict(self.snapshot, host=device_id, device_id=device_id + "-id",
+                        version=version or metrics.VERSION)
+        device.update(snapshot, 100)
+        device.status = status
+        self.hub._devices[device_id] = device
+        return device
+
+    def test_post_json(self):
+        self.set_response("/api/update", {"state": "downloading", "target_version": "1.1.0"})
+        status, data = hub.post_json(
+            self.url, "/api/update", payload={"x": 1}, timeout=2,
+            headers={"X-Tailpulse-Action": "update"},
+        )
+        self.assertEqual((status, data), (200, {"state": "downloading", "target_version": "1.1.0"}))
+        path, headers = self.listener.post_requests[-1]
+        self.assertEqual(path, "/api/update")
+        self.assertEqual(headers.get("Content-Type"), "application/json")
+        self.assertEqual(headers.get("X-Tailpulse-Action"), "update")
+        self.assertEqual(headers.get("Content-Length"), "8")
+
+        self.listener.responses["/api/update"] = (200, b"")
+        self.assertEqual(hub.post_json(self.url, "/api/update", timeout=2), (200, {}))
+        self.listener.responses["/api/update"] = (200, b"not json")
+        self.assertEqual(hub.post_json(self.url, "/api/update", timeout=2), (200, {}))
+        self.set_response("/api/update", {"error": "nope"}, status=404)
+        self.assertEqual(hub.post_json(self.url, "/api/update", timeout=2), (404, {"error": "nope"}))
+        self.assertEqual(hub.post_json("ftp://bad", "/api/update", timeout=2), (None, None))
+        self.assertEqual(hub.post_json("http://127.0.0.1:1", "/api/update", timeout=0.2), (None, None))
+
+    def test_device_update_state_clears_on_new_version(self):
+        device = hub.Device("peer", "peer", "manual", self.url)
+        device.update(dict(self.snapshot, version="1.0.2"), 100)
+        device.update_state = {"state": "updating", "from_version": "1.0.2", "target_version": "1.1.0"}
+        device.update(dict(self.snapshot, version="1.0.2"), 101)
+        self.assertEqual(device.update_state["state"], "updating")
+        device.update(dict(self.snapshot, version="1.1.0"), 102)
+        self.assertIsNone(device.update_state)
+
+        device.update_state = {"state": "updating", "from_version": "1.0.2", "target_version": None}
+        device.update(dict(self.snapshot, version="1.1.0"), 103)
+        self.assertIsNone(device.update_state)
+
+        device.update_state = {"state": "updating", "from_version": "1.0.2", "target_version": "1.1.0"}
+        payload = device.payload()
+        self.assertEqual((payload["version"], payload["update_state"]),
+                         ("1.1.0", {"state": "updating", "from_version": "1.0.2", "target_version": "1.1.0"}))
+
+    def test_devices_payload_includes_update_info(self):
+        self.add_peer("old", version="1.0.2")
+        self.add_peer("new", version="1.1.0")
+        self.add_peer("unknown", version="not-a-version")
+        self.hub.updater = FakeUpdater()
+        update_status = self.hub.updater.status()
+        payload = self.hub.get_devices_payload()
+        self.assertEqual(payload["hub"]["update"], update_status)
+        devices = {row["id"]: row for row in payload["devices"]}
+        self.assertEqual(devices["local"]["version"], metrics.VERSION)
+        self.assertEqual(devices["old"]["version"], "1.0.2")
+        self.assertTrue(devices["old"]["update_available"])
+        self.assertFalse(devices["new"]["update_available"])
+        self.assertFalse(devices["unknown"]["update_available"])
+        self.assertIsNone(devices["old"]["update_state"])
+
+    def test_trigger_peer_update_states(self):
+        device = self.add_peer("peer", version="1.0.2")
+        self.set_response("/api/update", {"state": "downloading", "target_version": "1.1.0"}, status=202)
+        code, body = self.hub.trigger_peer_update("peer")
+        self.assertEqual(code, 202)
+        self.assertEqual((body["id"], body["state"], body["supported"], body["error"]),
+                         ("peer", "updating", True, None))
+        self.assertEqual(device.update_state, {
+            "state": "updating", "supported": True, "error": None,
+            "from_version": "1.0.2", "target_version": "1.1.0",
+        })
+        path, headers = self.listener.post_requests[-1]
+        self.assertEqual(path, "/api/update")
+        self.assertEqual(headers.get("X-Tailpulse-Action"), "update")
+
+        self.set_response("/api/update", {"state": "up_to_date"}, status=200)
+        code, body = self.hub.trigger_peer_update("peer")
+        self.assertEqual((code, body["state"], body["error"]), (200, "up_to_date", None))
+        self.assertIsNone(device.update_state)
+
+        for legacy_status in (404, 405, 501):
+            with self.subTest(legacy_status=legacy_status):
+                self.set_response("/api/update", {"error": "not found"}, status=legacy_status)
+                code, body = self.hub.trigger_peer_update("peer")
+                self.assertEqual(code, 422)
+                self.assertEqual((body["state"], body["supported"]), ("unsupported", False))
+                self.assertIn("older version", body["error"])
+                self.assertEqual(device.update_state["state"], "unsupported")
+
+        self.set_response("/api/update", {"error": "Disabled on peer"}, status=403)
+        code, body = self.hub.trigger_peer_update("peer")
+        self.assertEqual((code, body["state"], body["error"]), (403, "disabled", "Disabled on peer"))
+        self.set_response("/api/update", {}, status=403)
+        code, body = self.hub.trigger_peer_update("peer")
+        self.assertEqual((code, body["error"]), (403, "Web updates are disabled on peer"))
+
+        self.set_response("/api/update", {"error": "Boom"}, status=500)
+        code, body = self.hub.trigger_peer_update("peer")
+        self.assertEqual((code, body["state"], body["error"]), (500, "error", "Boom"))
+        self.set_response("/api/update", {}, status=500)
+        code, body = self.hub.trigger_peer_update("peer")
+        self.assertEqual((code, body["error"]), (500, "Peer returned HTTP 500"))
+
+        device.status = "offline"
+        self.assertEqual(self.hub.trigger_peer_update("peer"),
+                         (409, {"id": "peer", "state": "offline", "error": "Device is offline"}))
+        self.assertEqual(self.hub.trigger_peer_update("missing"), (404, {"error": "Not found"}))
+
+        with patch.object(hub, "post_json", return_value=(None, None)):
+            device.status = "live"
+            code, body = self.hub.trigger_peer_update("peer")
+        self.assertEqual((code, body["state"], body["error"]), (502, "error", "Could not reach peer"))
+        self.assertEqual(device.update_state["state"], "error")
+
+    def test_trigger_peer_update_local_delegates_to_updater(self):
+        fake = FakeUpdater(start_result=(202, {"state": "downloading"}))
+        self.hub.updater = fake
+        self.assertEqual(self.hub.trigger_peer_update("local"), (202, {"state": "downloading"}))
+        self.assertEqual(fake.calls, [("start_update",)])
+
+    def test_peer_update_state_polls_failures_and_clears_legacy_cli_update(self):
+        # Regression for H4: failed peer update surfaces error; legacy CLI update clears unsupported state.
+        device = self.add_peer("peer", version="1.0.2")
+        self.set_response("/api/update", {"state": "downloading", "target_version": "1.1.0"}, status=202)
+        self.assertEqual(self.hub.trigger_peer_update("peer")[0], 202)
+        self.set_response("/api/update", {"state": "error", "error": "checksum mismatch"}, status=200)
+        self.hub._poll_peer(device)
+        self.assertEqual(device.update_state["state"], "error")
+        self.assertEqual(device.update_state["error"], "checksum mismatch")
+
+        self.set_response("/api/update", {}, status=404)
+        self.assertEqual(self.hub.trigger_peer_update("peer")[0], 422)
+        self.assertEqual(device.update_state["state"], "unsupported")
+        self.assertEqual(device.update_state["from_version"], "1.0.2")
+        device.update(dict(self.snapshot, version="1.1.0"), 200)
+        self.assertIsNone(device.update_state)
+
+    def test_trigger_fleet_update_updates_peers_before_hub(self):
+        events = []
+        self.add_peer("slow", version="1.0.2", url="http://slow:61210")
+        self.add_peer("legacy", version="1.0.2", url="http://legacy:61210")
+        self.add_peer("fresh", version="1.1.0", url="http://fresh:61210")
+        self.add_peer("offline", version="1.0.2", status="offline", url="http://offline:61210")
+        fake = FakeUpdater()
+        original_start = fake.start_update
+
+        def start_update():
+            events.append("hub")
+            return original_start()
+
+        fake.start_update = start_update
+        self.hub.updater = fake
+        responses = {
+            "http://slow:61210": (202, {"state": "downloading", "target_version": "1.1.0"}),
+            "http://legacy:61210": (404, {}),
+        }
+
+        def fake_post(url, endpoint, payload=None, timeout=15, headers=None):
+            events.append(url)
+            if url == "http://slow:61210":
+                time.sleep(0.05)
+            return responses[url]
+
+        with patch.object(hub, "post_json", side_effect=fake_post):
+            status, body = self.hub.trigger_fleet_update()
+        self.assertEqual(status, 202)
+        self.assertEqual([row["id"] for row in body["peers"]], ["legacy", "slow"])
+        peers = {row["id"]: row for row in body["peers"]}
+        self.assertEqual((peers["slow"]["status"], peers["slow"]["state"]), (202, "updating"))
+        self.assertEqual((peers["legacy"]["status"], peers["legacy"]["state"]), (422, "unsupported"))
+        self.assertEqual(body["hub"], {"status": 202, "state": "downloading", "target_version": "1.1.0"})
+        self.assertEqual(events[-1], "hub")
+        self.assertEqual(sorted(events[:-1]), ["http://legacy:61210", "http://slow:61210"])
+        self.assertEqual(fake.calls.count(("start_update",)), 1)
+
+    def test_trigger_fleet_update_fetches_latest_when_missing(self):
+        fake = FakeUpdater(status={"latest_version": None, "update_available": False})
+        fake.check_result = {"latest_version": "1.1.0", "update_available": True}
+        self.hub.updater = fake
+        self.add_peer("old", version="1.0.2", url="http://old:61210")
+        with patch.object(hub, "post_json", return_value=(202, {"state": "downloading"})):
+            status, body = self.hub.trigger_fleet_update()
+        self.assertEqual(fake.calls[0][0], "check_now")
+        self.assertEqual(status, 202)
+        self.assertEqual(body["peers"][0]["id"], "old")
+        self.assertEqual(fake.calls.count(("start_update",)), 1)
+
+    def test_trigger_fleet_update_rejects_when_web_update_disabled(self):
+        self.hub.updater = FakeUpdater(status={
+            "web_update_enabled": False, "self_update_reason": "Disabled by TAILPULSE_WEB_UPDATE=0",
+        })
+        self.add_peer("old", version="1.0.2")
+        status, body = self.hub.trigger_fleet_update()
+        self.assertEqual(status, 403)
+        self.assertEqual(body["error"], "Disabled by TAILPULSE_WEB_UPDATE=0")
+        self.assertEqual(body["peers"], [])
+
 
 class TailscaleListenerTests(unittest.TestCase):
     def watch(self, *lookups, stop_serving_after=()):
@@ -733,6 +979,15 @@ class ServerTests(unittest.TestCase):
         self.assertIn("<title>nemeton · tailpulse</title>".encode(), html)
         self.assertNotIn(b"{{HOST}}", html)
         self.assertIn(b"device-nav.stuck", html)
+        for marker in (
+            b'id="fleet-update"',
+            b'id="fleet-foot"',
+            b'id="device-update"',
+            b"X-Tailpulse-Action",
+            b"api/update/all",
+            b"api/update",
+        ):
+            self.assertIn(marker, html)
 
         body, content_type = self.get("/manifest.webmanifest")
         self.assertEqual(content_type, "application/manifest+json")
@@ -744,3 +999,140 @@ class ServerTests(unittest.TestCase):
         body, content_type = self.get("/sw.js")
         self.assertEqual(content_type, "text/javascript")
         self.assertIn(b"tailpulse-v3", body)
+
+    def test_update_status_endpoint(self):
+        status = self.get_json("/api/update")
+        self.assertIn("current_version", status)
+        self.assertIn("web_update_enabled", status)
+        with patch.object(self.hub.updater, "check_now", wraps=self.hub.updater.check_now) as check:
+            refreshed = self.get_json("/api/update?refresh=1")
+        check.assert_called_once_with(force=False, min_interval=30.0)
+        self.assertEqual(refreshed, status)
+
+    def test_devices_include_update_fields(self):
+        payload = self.get_json("/api/devices")
+        self.assertIn("update", payload["hub"])
+        for device in payload["devices"]:
+            with self.subTest(device=device["id"]):
+                self.assertIn("version", device)
+                self.assertIn("update_state", device)
+                self.assertIsInstance(device["update_available"], bool)
+
+
+class UpdateApiTests(unittest.TestCase):
+    def setUp(self):
+        self.updater = FakeUpdater()
+        self.hub = hub.Hub(hub_enabled=False, updater_instance=self.updater)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.hub.peers_path = Path(directory.name) / "peers.json"
+        self.listener = serve(server.Server(("127.0.0.1", 0), server.Handler, self.hub), self.addCleanup)
+        self.host = f"127.0.0.1:{self.listener.server_port}"
+
+    def request(self, method, path, headers=None, body=None, status=200):
+        connection = http.client.HTTPConnection("127.0.0.1", self.listener.server_port, timeout=3)
+        try:
+            connection.request(method, path, body=body, headers=headers or {})
+            with connection.getresponse() as response:
+                raw = response.read()
+                self.assertEqual(response.status, status, path)
+                return json.loads(raw)
+        finally:
+            connection.close()
+
+    def test_update_status_and_refresh(self):
+        self.assertEqual(self.request("GET", "/api/update"), self.updater.status_payload)
+        self.updater.check_result = {"latest_version": "1.2.0"}
+        data = self.request("GET", "/api/update?refresh=1")
+        self.assertEqual(data["latest_version"], "1.2.0")
+        self.assertEqual(self.updater.calls, [("check_now", False, 30.0)])
+
+    def test_post_update_csrf_and_success(self):
+        self.assertEqual(self.request("POST", "/api/update", body=b"{}", status=403),
+                         {"error": "Missing or invalid X-Tailpulse-Action header"})
+        self.assertEqual(self.request("POST", "/api/update", headers={
+            "X-Tailpulse-Action": "update", "Origin": "http://evil.example",
+        }, body=b"{}", status=403), {"error": "Cross-origin request blocked"})
+        self.assertEqual(self.request("POST", "/api/update", headers={
+            "X-Tailpulse-Action": "update", "Referer": "http://evil.example/page",
+        }, body=b"{}", status=403), {"error": "Cross-origin request blocked"})
+        self.assertEqual(self.updater.calls, [])
+
+        expected = {"state": "downloading", "target_version": "1.1.0"}
+        self.assertEqual(self.request("POST", "/api/update", headers={
+            "X-Tailpulse-Action": "update", "Origin": f"http://{self.host}",
+        }, body=b"{}", status=202), expected)
+        self.assertEqual(self.request("POST", "/api/update", headers={
+            "X-Tailpulse-Action": "update", "Referer": f"http://{self.host}/",
+        }, body=b"{}", status=202), expected)
+        self.assertEqual(self.request("POST", "/api/update", headers={
+            "X-Tailpulse-Action": "update",
+        }, body=b"{}", status=202), expected)
+        self.assertEqual(self.updater.calls, [("start_update",)] * 3)
+
+    def test_csrf_enforced_on_all_update_routes(self):
+        for path in ("/api/update", "/api/update/all", "/api/devices/local/update"):
+            with self.subTest(path=path):
+                self.assertEqual(self.request("POST", path, body=b"{}", status=403),
+                                 {"error": "Missing or invalid X-Tailpulse-Action header"})
+                self.assertEqual(self.request("POST", path, headers={
+                    "X-Tailpulse-Action": "update", "Origin": "http://evil.example",
+                }, body=b"{}", status=403), {"error": "Cross-origin request blocked"})
+                self.assertEqual(self.request("POST", path, headers={
+                    "X-Tailpulse-Action": "update", "Referer": "http://evil.example/x",
+                }, body=b"{}", status=403), {"error": "Cross-origin request blocked"})
+                self.assertEqual(self.request("POST", path, headers={
+                    "X-Tailpulse-Action": "delete",
+                }, body=b"{}", status=403),
+                    {"error": "Missing or invalid X-Tailpulse-Action header"})
+        self.assertEqual(self.updater.calls, [])
+
+    def test_post_fleet_update(self):
+        self.assertEqual(self.request("POST", "/api/update/all", body=b"{}", status=403),
+                         {"error": "Missing or invalid X-Tailpulse-Action header"})
+        data = self.request("POST", "/api/update/all", headers={
+            "X-Tailpulse-Action": "update", "Origin": f"http://{self.host}",
+        }, body=b"{}", status=202)
+        self.assertEqual(data["hub"]["status"], 202)
+        self.assertEqual(data["peers"], [])
+        self.assertEqual(self.updater.calls, [("start_update",)])
+
+    def test_post_device_update(self):
+        device = hub.Device("peer", "peer", "manual", "http://peer:61210")
+        device.update({"version": "1.0.2"}, 100)
+        self.hub._devices["peer"] = device
+        with patch.object(hub, "post_json", return_value=(202, {"state": "downloading", "target_version": "1.1.0"})):
+            data = self.request("POST", "/api/devices/peer/update", headers={
+                "X-Tailpulse-Action": "update",
+            }, body=b"{}", status=202)
+        self.assertEqual((data["id"], data["state"]), ("peer", "updating"))
+        self.assertEqual(device.update_state["target_version"], "1.1.0")
+
+        with patch.object(hub, "post_json", return_value=(404, {})):
+            data = self.request("POST", "/api/devices/peer/update", headers={
+                "X-Tailpulse-Action": "update",
+            }, body=b"{}", status=422)
+        self.assertEqual((data["state"], data["supported"]), ("unsupported", False))
+
+        self.assertEqual(self.request("POST", "/api/devices/missing/update", headers={
+            "X-Tailpulse-Action": "update",
+        }, body=b"{}", status=404), {"error": "Not found"})
+
+    def test_post_device_local_update_allowed_without_origin(self):
+        data = self.request("POST", "/api/devices/local/update", headers={
+            "X-Tailpulse-Action": "update",
+        }, body=b"{}", status=202)
+        self.assertEqual(data, {"state": "downloading", "target_version": "1.1.0"})
+        self.assertEqual(self.updater.calls, [("start_update",)])
+
+    def test_post_unknown_and_body_limit(self):
+        self.assertEqual(self.request("POST", "/api/nope", headers={
+            "X-Tailpulse-Action": "update",
+        }, body=b"{}", status=404), {"error": "Not found"})
+        self.assertEqual(self.request("POST", "/api/update", headers={
+            "X-Tailpulse-Action": "update", "Content-Length": "70000",
+        }, status=413), {"error": "Request body too large"})
+        self.assertEqual(self.request("POST", "/api/update", headers={
+            "X-Tailpulse-Action": "update", "Content-Length": "abc",
+        }, status=400), {"error": "Invalid Content-Length"})
+        self.assertEqual(self.updater.calls, [])

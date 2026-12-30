@@ -3,6 +3,7 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_call:
 
 jobs:
   check:
@@ -26,7 +27,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Compile Python files
-        run: python -m py_compile app/metrics.py app/hub.py app/server.py tests/test_tailpulse.py
+        run: python -m py_compile app/metrics.py app/updater.py app/hub.py app/server.py tests/test_tailpulse.py tests/test_updater.py
       - name: Unit and integration tests
         run: python -m unittest discover -s tests -v
       - name: Validate PowerShell syntax
@@ -75,6 +76,7 @@ jobs:
                       "/api/devices/local/now": 200,
                       "/api/devices/local/history": 200,
                       "/api/devices/nonexistent/now": 404,
+                      "/api/update": 200,
                   }
                   connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                   try:
@@ -86,7 +88,20 @@ jobs:
                           if path == "/api/now":
                               data = json.loads(body)
                               assert data["host"] and 0 <= data["cpu"] <= 100
+                          if path == "/api/update":
+                              data = json.loads(body)
+                              assert data["current_version"], data
                           print(expected, path)
+                      connection.request("POST", "/api/update")
+                      with connection.getresponse() as response:
+                          body = response.read()
+                          assert response.status == 403, (
+                              "POST /api/update without header",
+                              response.status,
+                          )
+                          data = json.loads(body)
+                          assert data["error"], data
+                      print(403, "POST /api/update (missing X-Tailpulse-Action)")
                   finally:
                       connection.close()
               finally:
