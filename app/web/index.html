@@ -122,7 +122,7 @@
   .gauge .track, .gauge .arc { fill: none; stroke-width: 9; stroke-linecap: round; }
   .gauge .track { stroke: var(--track); }
   .gauge .arc { transition: stroke-dashoffset .9s cubic-bezier(.2,.8,.2,1); }
-  .gauge .center { position: absolute; left: 0; right: 0; top: 16px; height: calc(min(132px, 100% - 28px)); display: grid; place-items: center; pointer-events: none; }
+  .gauge .center { position: absolute; left: 0; right: 0; top: 16px; width: min(132px, 100% - 28px); aspect-ratio: 1; margin-inline: auto; display: grid; place-items: center; pointer-events: none; }
   .gauge .val { font-size: 28px; font-weight: 750; letter-spacing: -.03em; margin-top: 4px; }
   .gauge .val .u { font-size: 14px; color: var(--muted); font-weight: 600; margin-left: 1px; }
   .gauge .lbl { margin-top: -8px; font-size: 13px; font-weight: 650; }
