@@ -210,11 +210,15 @@ class VerificationAndExtractionTests(unittest.TestCase):
             self.assertIn('1.0.2', (root / "app" / "metrics.py").read_text(encoding="utf-8"))
             self.assertFalse((root / "app.new").exists())
 
-            # Successful swap replaces app/, saves app.prev/, and updates bin/tailpulse.
+            # Successful swap replaces app/, saves app.prev/, and updates platform CLI scripts.
             updater.atomic_swap(root, stage, bin_dir=bin_dir)
             self.assertIn('1.1.0', (root / "app" / "metrics.py").read_text(encoding="utf-8"))
             self.assertIn('1.0.2', (root / "app.prev" / "metrics.py").read_text(encoding="utf-8"))
-            self.assertIn("echo ok", (bin_dir / "tailpulse").read_text(encoding="utf-8"))
+            if updater.metrics.os_type() == "windows":
+                self.assertIn("Write-Host ok", (bin_dir / "tailpulse.ps1").read_text(encoding="utf-8"))
+                self.assertIn("@echo off", (bin_dir / "tailpulse.cmd").read_text(encoding="utf-8"))
+            else:
+                self.assertIn("echo ok", (bin_dir / "tailpulse").read_text(encoding="utf-8"))
 
 
 class UpdaterLifecycleTests(unittest.TestCase):
@@ -223,7 +227,7 @@ class UpdaterLifecycleTests(unittest.TestCase):
         self.addCleanup(self.mock_server.close)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.install_root = Path(self.tmp.name) / "tailpulse"
+        self.install_root = (Path(self.tmp.name).resolve() / "tailpulse")
         self.app_dir = self.install_root / "app"
         for rel, content in make_release_files("1.0.2").items():
             if rel.startswith("app/"):
