@@ -210,7 +210,10 @@
   .ctr .d { color: var(--muted); font-size: 12.5px; flex: none; max-width: 50%; text-align: right; overflow-wrap: anywhere; }
 
   footer { text-align: center; color: var(--faint); font-size: 12px; margin-top: 4px; overflow-wrap: anywhere; }
-  footer a { color: var(--muted); text-decoration: none; }
+  footer a, .foot-btn { color: var(--muted); text-decoration: none; }
+  .foot-btn { background: none; border: 0; padding: 0; font: inherit; cursor: pointer; }
+  .foot-btn:hover { text-decoration: underline; }
+  .foot-btn:disabled { opacity: .55; cursor: default; text-decoration: none; }
   [hidden] { display: none !important; }
   .empty { color: var(--faint); font-size: 13px; margin-top: 10px; }
 </style>
@@ -249,6 +252,7 @@
       <p class="muted">On another device in your tailnet, run <code>./install.sh --peer</code> on Linux or macOS, or <code>install.ps1</code> on Windows. Then scan to find it.</p>
       <button class="control" id="scan-tailnet" type="button">Scan tailnet</button>
     </section>
+    <footer id="fleet-foot" hidden></footer>
   </div>
 
   <div class="view" id="device-view" hidden>
@@ -1043,8 +1047,21 @@ function renderDeviceUpdate() {
   renderBanner(el, tone, activeNow, title, `${msg ? `<div class="update-msg">${msg}</div>` : ''}${extra.join('')}`, actions);
 }
 
+function renderFleetFoot() {
+  const el = $('fleet-foot');
+  if (!el) return;
+  const ver = hub?.version || hub?.update?.current_version || '';
+  if (!ver) { el.hidden = true; return; }
+  el.hidden = false;
+  const checkBtn = hub?.update?.check_enabled !== false
+    ? ` · <button class="foot-btn" type="button" data-action="check"${updateCheckBusy || updateBusy ? ' disabled' : ''}>${updateCheckBusy ? 'Checking…' : 'Check for updates'}</button>`
+    : '';
+  setHTML(el, `<a href="https://github.com/SandunRathsara/tailpulse" target="_blank" rel="noopener">tailpulse ${versionText(ver)}</a>${checkBtn}`);
+}
+
 function renderUpdateBanners() {
   renderFleetUpdate();
+  renderFleetFoot();
   renderDeviceUpdate();
 }
 
@@ -1070,6 +1087,7 @@ function renderFleet() {
     : fleetOnline ? '0 of 0 online' : 'Waiting for fleet data';
   renderFleetStatus();
   renderFleetUpdate();
+  renderFleetFoot();
   updateLinks($('device-list'), devices.map(deviceCard).join(''));
   $('peer-helper').hidden = !(hub?.hub_enabled && devices.length <= 1);
 }
@@ -1239,6 +1257,7 @@ function route() {
 $('rescan').addEventListener('click', () => loadFleet(true));
 $('scan-tailnet').addEventListener('click', () => loadFleet(true));
 $('fleet-update').addEventListener('click', onUpdateClick);
+$('fleet-foot').addEventListener('click', onUpdateClick);
 $('device-update').addEventListener('click', onUpdateClick);
 window.addEventListener('scroll', syncNav, { passive: true });
 window.addEventListener('hashchange', route);

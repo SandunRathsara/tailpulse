@@ -981,6 +981,7 @@ class ServerTests(unittest.TestCase):
         self.assertIn(b"device-nav.stuck", html)
         for marker in (
             b'id="fleet-update"',
+            b'id="fleet-foot"',
             b'id="device-update"',
             b"X-Tailpulse-Action",
             b"api/update/all",
